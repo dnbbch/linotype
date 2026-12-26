@@ -422,8 +422,15 @@ final class LayoutSwitcher {
         func descendants(_ view: NSView) -> [NSView] {
             [view] + view.subviews.flatMap(descendants)
         }
-        let sidebar = descendants(content).compactMap { $0 as? NSTextField }.first { $0.stringValue == "Текст" }!
-        sidebar.superview!.mouseDown(with: NSEvent())
+        let toolbar = controller.window!.toolbar!
+        precondition(toolbar.items.count == 5)
+        for item in toolbar.items {
+            precondition(NSApp.sendAction(item.action!, to: item.target, from: item))
+            content.layoutSubtreeIfNeeded()
+            precondition(toolbar.selectedItemIdentifier == item.itemIdentifier)
+        }
+        let textItem = toolbar.items.first { $0.label == "Текст" }!
+        precondition(NSApp.sendAction(textItem.action!, to: textItem.target, from: textItem))
         for mode in [1, 0] {
             content.layoutSubtreeIfNeeded()
             let toggle = descendants(content).compactMap { $0 as? NSSegmentedControl }.first!

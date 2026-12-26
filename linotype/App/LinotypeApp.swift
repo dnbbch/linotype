@@ -106,7 +106,17 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
     private func maybeShowOnboarding() {
         guard !SettingsStore.shared.didOnboard, !AXIsProcessTrusted() else { return }
         SettingsStore.shared.didOnboard = true
-        let controller = OnboardingWindowController()
+        showWelcome()
+    }
+
+    @objc private func showWelcome() {
+        let controller: OnboardingWindowController
+        if let existing = onboardingWindowController, existing.window?.isVisible == true || existing.window?.isMiniaturized == true {
+            controller = existing
+            controller.window?.deminiaturize(nil)
+        } else {
+            controller = OnboardingWindowController()
+        }
         onboardingWindowController = controller
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
@@ -164,6 +174,7 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
         menu.addItem(pauseItem)
 
         menu.addItem(.separator())
+        menu.addItem(NSMenuItem(title: "Добро пожаловать…", action: #selector(showWelcome), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Настройки…", action: #selector(openSettings), keyEquivalent: ","))
         menu.addItem(NSMenuItem(title: "Запускать при входе", action: #selector(toggleLaunchAtLogin), keyEquivalent: ""))
         menu.addItem(.separator())

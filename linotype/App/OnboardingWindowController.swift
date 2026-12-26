@@ -14,16 +14,18 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
 
     convenience init() {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 460, height: 420),
+            contentRect: NSRect(x: 0, y: 0, width: 480, height: 440),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered, defer: false
         )
-        window.title = "Добро пожаловать в linotype"
+        window.title = "Добро пожаловать в Linotype"
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
         window.isReleasedWhenClosed = false
         self.init(window: window)
         window.delegate = self
         buildLayout()
-        startStatusPolling()
+        if !AXIsProcessTrusted() { startStatusPolling() }
         window.center()
     }
 
@@ -32,30 +34,30 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
 
         let iconView = NSImageView(image: NSApp.applicationIconImage)
         iconView.translatesAutoresizingMaskIntoConstraints = false
-        iconView.widthAnchor.constraint(equalToConstant: 64).isActive = true
-        iconView.heightAnchor.constraint(equalToConstant: 64).isActive = true
+        iconView.widthAnchor.constraint(equalToConstant: 90).isActive = true
+        iconView.heightAnchor.constraint(equalToConstant: 90).isActive = true
 
-        let title = NSTextField(labelWithString: "linotype")
-        title.font = .systemFont(ofSize: 28, weight: .bold)
+        let title = NSTextField(labelWithString: "Linotype")
+        title.font = .systemFont(ofSize: 32, weight: .bold)
 
         let pitch = NSTextField(wrappingLabelWithString:
-            "Автоматически исправляет раскладку, когда слово набрано не в той — «ghbdtn» → «привет».")
+            "Наберите ghbdtn, и Linotype исправит его на «привет».")
         pitch.font = .systemFont(ofSize: 13)
         pitch.textColor = .secondaryLabelColor
 
         let permission = NSTextField(wrappingLabelWithString:
-            "Для этого нужен доступ «Универсальный доступ» (Accessibility): "
-            + "linotype читает нажатия клавиш только чтобы поправить раскладку. Всё работает "
-            + "на вашем Mac — ничего не отправляется в сеть.")
-        permission.font = .systemFont(ofSize: 12)
-        permission.textColor = .tertiaryLabelColor
+            "Разрешите Linotype обрабатывать нажатия клавиш в разделе «Универсальный доступ». Текст остаётся на вашем Mac.")
+        permission.textColor = .secondaryLabelColor
+        permission.font = .systemFont(ofSize: 13)
+        permission.alignment = .center
+        pitch.alignment = .center
 
         statusLabel.font = .systemFont(ofSize: 12, weight: .medium)
-        updateStatus()
+
 
         // Compact cheat-sheet so the power features are discoverable from day one.
         let cheatSheet = NSTextField(wrappingLabelWithString: hotkeyCheatSheet())
-        cheatSheet.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        cheatSheet.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
         cheatSheet.textColor = .secondaryLabelColor
 
         openButton.title = "Открыть Системные настройки"
@@ -67,13 +69,15 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
         let laterButton = NSButton(title: "Позже", target: self, action: #selector(dismiss))
         laterButton.bezelStyle = .rounded
 
+        updateStatus()
+        laterButton.isHidden = AXIsProcessTrusted()
         let buttons = NSStackView(views: [laterButton, openButton])
         buttons.orientation = .horizontal
         buttons.spacing = 12
 
         let stack = NSStackView(views: [iconView, title, pitch, permission, statusLabel, cheatSheet, buttons])
         stack.orientation = .vertical
-        stack.alignment = .leading
+        stack.alignment = .centerX
         stack.spacing = 14
         stack.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(stack)
@@ -82,7 +86,9 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
             stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 28),
             stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -28),
             stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 24),
-            buttons.trailingAnchor.constraint(equalTo: stack.trailingAnchor),
+            permission.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            pitch.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            stack.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor, constant: -16),
         ])
     }
 
@@ -96,7 +102,7 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
         case .singleOption: trigger = "Одиночный Option"
         }
         return "⌘⌥L — исправить выделенное / последнее набранное\n"
-             + "⌘⌥' — «ёлочки»\n"
+             + "⌘⌥' — оформить кавычки\n"
              + "⌘⇧V — вставить без форматирования\n"
              + "\(trigger) — переключить последнее слово"
     }

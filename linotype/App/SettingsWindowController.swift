@@ -1,17 +1,13 @@
 import Cocoa
 import ServiceManagement
 
-/// Settings window: a flat (non-vibrant) sidebar of sections on the left,
-/// grouped outline cards on the right. Orange accent.
-final class SettingsWindowController: NSWindowController, NSWindowDelegate {
-
-    /// Brand accent (orange, matches the icon).
-    static let accent = NSColor(red: 0.96, green: 0.51, blue: 0.12, alpha: 1)
+final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate {
+    static let accent = NSColor.controlAccentColor
 
     private struct Section { let title: String; let symbol: String; let build: () -> NSView }
 
     private var sections: [Section] = []
-    private var sidebarItems: [SidebarItem] = []
+
     private var contentScroll: NSScrollView!
     private var selectedIndex = -1
     private weak var verboseSwitch: NSSwitch?
@@ -24,7 +20,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     convenience init() {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 720, height: 520),
+            contentRect: NSRect(x: 0, y: 0, width: 620, height: 550),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered, defer: false
         )
@@ -50,77 +46,55 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private func buildLayout() {
         guard let content = window?.contentView else { return }
 
-        // Flat sidebar — a plain view, no vibrancy.
-        let sidebar = NSView()
-        sidebar.translatesAutoresizingMaskIntoConstraints = false
-        content.addSubview(sidebar)
-
-        // Thin vertical divider between sidebar and content.
-        let divider = NSBox()
-        divider.boxType = .separator
-        divider.translatesAutoresizingMaskIntoConstraints = false
-        content.addSubview(divider)
-
-        let sidebarStack = NSStackView()
-        sidebarStack.orientation = .vertical
-        sidebarStack.alignment = .leading
-        sidebarStack.spacing = 2
-        sidebarStack.edgeInsets = NSEdgeInsets(top: 16, left: 10, bottom: 16, right: 10)
-        sidebarStack.translatesAutoresizingMaskIntoConstraints = false
-        sidebar.addSubview(sidebarStack)
-
-        for (i, section) in sections.enumerated() {
-            let item = SidebarItem(title: section.title, symbol: section.symbol) { [weak self] in
-                self?.select(i)
-            }
-            sidebarItems.append(item)
-            sidebarStack.addArrangedSubview(item)
-            item.widthAnchor.constraint(equalTo: sidebarStack.widthAnchor, constant: -20).isActive = true
-        }
-
-        // Version label at the bottom of the sidebar.
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
-        let footer = NSTextField(labelWithString: "linotype v\(version)")
-        footer.font = .systemFont(ofSize: 11)
-        footer.textColor = .tertiaryLabelColor
-        footer.translatesAutoresizingMaskIntoConstraints = false
-        sidebar.addSubview(footer)
+        let toolbar = NSToolbar(identifier: "LinotypeSettings")
+        toolbar.delegate = self
+        toolbar.displayMode = .iconAndLabel
+        toolbar.allowsUserCustomization = false
+        window?.toolbarStyle = .preference
+        window?.toolbar = toolbar
 
         contentScroll = NSScrollView()
         contentScroll.hasVerticalScroller = true
         contentScroll.drawsBackground = false
         contentScroll.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(contentScroll)
-
         NSLayoutConstraint.activate([
-            sidebar.topAnchor.constraint(equalTo: content.topAnchor),
-            sidebar.bottomAnchor.constraint(equalTo: content.bottomAnchor),
-            sidebar.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            sidebar.widthAnchor.constraint(equalToConstant: 200),
-
-            sidebarStack.topAnchor.constraint(equalTo: sidebar.topAnchor),
-            sidebarStack.leadingAnchor.constraint(equalTo: sidebar.leadingAnchor),
-            sidebarStack.trailingAnchor.constraint(equalTo: sidebar.trailingAnchor),
-
-            footer.leadingAnchor.constraint(equalTo: sidebar.leadingAnchor, constant: 18),
-            footer.bottomAnchor.constraint(equalTo: sidebar.bottomAnchor, constant: -16),
-
-            divider.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor),
-            divider.topAnchor.constraint(equalTo: content.topAnchor),
-            divider.bottomAnchor.constraint(equalTo: content.bottomAnchor),
-            divider.widthAnchor.constraint(equalToConstant: 1),
-
             contentScroll.topAnchor.constraint(equalTo: content.topAnchor),
             contentScroll.bottomAnchor.constraint(equalTo: content.bottomAnchor),
-            contentScroll.leadingAnchor.constraint(equalTo: divider.trailingAnchor),
+            contentScroll.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             contentScroll.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-
-            // Deterministic content size: the sidebar and scroll only follow the
-            // window height, they don't define it, so without this the window's
-            // fitting height is ~0 and it collapses to the title bar.
-            contentScroll.widthAnchor.constraint(equalToConstant: 519),
-            contentScroll.heightAnchor.constraint(equalToConstant: 520),
+            contentScroll.widthAnchor.constraint(equalToConstant: 620),
+            contentScroll.heightAnchor.constraint(equalToConstant: 550),
         ])
+    }
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        sections.map { NSToolbarItem.Identifier($0.symbol) }
+    }
+
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        toolbarDefaultItemIdentifiers(toolbar)
+    }
+
+    func toolbarSelectableItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        toolbarDefaultItemIdentifiers(toolbar)
+    }
+
+    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
+                 willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        guard let index = sections.firstIndex(where: { $0.symbol == id.rawValue }) else { return nil }
+        let section = sections[index]
+        let item = NSToolbarItem(itemIdentifier: id)
+        item.label = section.title
+        item.image = NSImage(systemSymbolName: section.symbol, accessibilityDescription: section.title)
+        item.tag = index
+        item.target = self
+        item.action = #selector(selectSection(_:))
+        return item
+    }
+
+    @objc private func selectSection(_ sender: NSToolbarItem) {
+        select(sender.tag)
     }
 
     private func select(_ index: Int) {
@@ -128,7 +102,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         saveExceptions()
         if appsEditor != nil || selectedIndex == 4 { cachedSections[selectedIndex] = nil }
         selectedIndex = index
-        for (i, item) in sidebarItems.enumerated() { item.isSelected = (i == index) }
+        window?.toolbar?.selectedItemIdentifier = NSToolbarItem.Identifier(sections[index].symbol)
 
         let view = cachedSections[index] ?? sections[index].build()
         cachedSections[index] = view
@@ -552,63 +526,19 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     }
 }
 
-// MARK: - Sidebar item
-
-private final class SidebarItem: NSView {
-    private let label = NSTextField(labelWithString: "")
-    private let icon = NSImageView()
-    private let onClick: () -> Void
-    var isSelected = false { didSet { update() } }
-
-    init(title: String, symbol: String, onClick: @escaping () -> Void) {
-        self.onClick = onClick
-        super.init(frame: .zero)
-        wantsLayer = true
-        layer?.cornerRadius = 7
-        translatesAutoresizingMaskIntoConstraints = false
-
-        icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-        icon.contentTintColor = .secondaryLabelColor
-        icon.translatesAutoresizingMaskIntoConstraints = false
-        label.stringValue = title
-        label.font = .systemFont(ofSize: 13)
-        label.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(icon); addSubview(label)
-        NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 30),
-            icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-            icon.centerYAnchor.constraint(equalTo: centerYAnchor),
-            icon.widthAnchor.constraint(equalToConstant: 18),
-            label.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 8),
-            label.centerYAnchor.constraint(equalTo: centerYAnchor),
-        ])
-    }
-
-    required init?(coder: NSCoder) { fatalError() }
-
-    private func update() {
-        layer?.backgroundColor = isSelected ? SettingsWindowController.accent.cgColor : NSColor.clear.cgColor
-        label.textColor = isSelected ? .white : .labelColor
-        icon.contentTintColor = isSelected ? .white : .secondaryLabelColor
-    }
-
-    override func mouseDown(with event: NSEvent) { onClick() }
-}
-
 // MARK: - Helpers
 
 private final class FlippedView: NSView {
     override var isFlipped: Bool { true }
 }
 
-/// Outline settings card: a thin border only, no fill — the window shows
-/// through. Re-applies on appearance (light/dark) changes.
+
 private final class CardView: NSView {
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
-        layer?.cornerRadius = 8
-        layer?.borderWidth = 1
+        layer?.cornerRadius = 14
+        layer?.borderWidth = 0.5
         apply()
     }
     required init?(coder: NSCoder) { fatalError() }
@@ -620,7 +550,7 @@ private final class CardView: NSView {
 
     private func apply() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = NSColor.clear.cgColor
+            layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
             layer?.borderColor = NSColor.separatorColor.cgColor
         }
     }
