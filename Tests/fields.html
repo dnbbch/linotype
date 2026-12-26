@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Linotype · Проверка ввода</title>
+<style>
+:root{color-scheme:light dark}body{max-width:640px;margin:6vh auto;padding:16px;font:17px/1.5 system-ui}
+input,textarea,div{display:block;width:100%;margin:6px 0 20px;box-sizing:border-box;padding:12px;border:1px solid #8889;border-radius:10px;font:20px system-ui;min-height:54px}
+output{color:#168b63}code{font-weight:bold}button{font:inherit}
+</style>
+<h1>Проверка Linotype</h1>
+<p>В английской раскладке набери <code>ghbdtn</code> и пробел. Ожидается <b>привет</b> с одним пробелом. Для ручной проверки набери то же слово и дважды нажми Shift до пробела.</p>
+<label>Обычное поле<input autocomplete="off"></label>
+<label>Поиск с выделенной подсказкой<input type="search" autocomplete="off" id="search"></label>
+<label>Многострочный текст<textarea>👋 </textarea></label>
+Редактор сайта<div contenteditable="true" role="textbox"></div>
+<button onclick="location.reload()">Сбросить</button>
+<output aria-live="polite"></output>
+<script>
+document.querySelector('#search').oninput = e => {
+ const field = e.target, prefix = field.value;
+ if (prefix && 'ghbdtn'.startsWith(prefix) && e.inputType === 'insertText') {
+   field.value = prefix + 'xyz';
+   field.setSelectionRange(prefix.length, field.value.length);
+ }
+};
+document.addEventListener('input', e => {
+ const text = e.target.value ?? e.target.innerText;
+ document.querySelector('output').textContent = 'Последний ввод · ' + text.replace(/[ \u00a0]/g,'␣');
+});
+</script></html>
