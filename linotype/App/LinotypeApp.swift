@@ -1,13 +1,15 @@
 import Cocoa
 import ServiceManagement
 
+#if !INPUT_TESTS
 @main
+#endif
 final class LinotypeApp: NSObject, NSApplicationDelegate {
 
     private var statusItem: NSStatusItem!
-    private var eventTap: EventTap!
+    private(set) var eventTap: EventTap!
     private var classifier: Classifier?
-    private var layoutSwitcher: LayoutSwitcher!
+    private(set) var layoutSwitcher: LayoutSwitcher!
     private var settingsWindowController: SettingsWindowController?
     private let hud = SwitchHUD()
     private let yoficator = Yoficator()
@@ -19,6 +21,7 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
     }
 
     private var permissionTimer: Timer?
+    private var accessibilityProcess: pid_t?
 
     // Keeps the 1.5s permission poll from writing an identical failure line on
     // every tick; reset once the tap starts so a later loss is logged again.
@@ -36,7 +39,11 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
     // Overlay/search fields that drop rapid synthetic backspaces — injection into
     // these is paced (see LayoutSwitcher.slowInjectionKeyDelay); everything else
     // keeps zero-latency injection.
-    private static let slowInjectionApps: Set<String> = ["com.apple.Spotlight", "com.apple.finder"]
+    private static let slowInjectionApps: Set<String> = ["com.apple.Spotlight", "com.apple.campo", "com.apple.finder"]
+
+    // Roles whose AX value is a plain editable field — the same set replaceWord
+    // trusts for in-place text writes.
+    private static let axTextRoles = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"]
 
     // ⌘⌥L with no selection converts the just-typed word(s). Repeated presses
     // within the window extend the span one word further back each time; any real
@@ -45,11 +52,6 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
     private var convertTypedWordCount = 0
     private var convertTypedGeneration = -1
     private static let convertTypedWindow: TimeInterval = 1.5
-
-    // Recent auto-corrections (newest last), surfaced in the menu so the user can
-    // teach "leave this alone" with one click. In-memory only — a session's worth.
-    private var recentCorrections: [(original: String, corrected: String)] = []
-    private static let maxRecentCorrections = 5
 
     // Temporary pause: a soft, timed disable that does NOT flip autoSwitchEnabled,
     // so it auto-resumes and the user's real preference is untouched.
@@ -80,17 +82,14 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Anchor every log session to a concrete build and configuration — an
-        // "app not switching" report is undiagnosable without knowing which
-        // binary ran and with what settings.
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
-        let s = SettingsStore.shared
-        DiagnosticLog.log("START v\(version) (\(build)) path=\(Bundle.main.bundlePath) "
-            + "trig=\(s.manualTrigger.rawValue) thr=\(String(format: "%.2f", s.confidenceThreshold)) "
-            + "auto=\(s.autoSwitchEnabled) yo=\(s.smartYo) dashes=\(s.smartDashes) "
-            + "learn=\(s.adaptiveLearning) excl=\(s.excludedBundleIDs.count)")
-
+        // A second copy must never install another keyboard event tap.
+        if let identifier = Bundle.main.bundleIdentifier,
+           NSRunningApplication.runningApplications(withBundleIdentifier: identifier)
+            .contains(where: { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier && !$0.isTerminated }) {
+            NSApp.terminate(nil)
+            return
+        }
+        DiagnosticLog.log("START build=\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?")")
         setupMenuBar()
         setupComponents()
         ensureAccessibilityAndStart()
@@ -164,16 +163,11 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
         pauseItem.tag = Self.pauseItemTag
         menu.addItem(pauseItem)
 
-        // Dynamic sections (recent corrections, suggestions) are inserted here on
-        // every open, between this separator and the static tail below.
-        let dynamicAnchor = NSMenuItem.separator()
-        dynamicAnchor.tag = Self.dynamicAnchorTag
-        menu.addItem(dynamicAnchor)
-
+        menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Настройки…", action: #selector(openSettings), keyEquivalent: ","))
         menu.addItem(NSMenuItem(title: "Запускать при входе", action: #selector(toggleLaunchAtLogin), keyEquivalent: ""))
         menu.addItem(.separator())
-        menu.addItem(NSMenuItem(title: "Quit linotype", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        menu.addItem(NSMenuItem(title: "Завершить Linotype", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
 
         menu.delegate = self
         statusItem.menu = menu
@@ -185,16 +179,12 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
     private static let toggleItemTag = 1
     private static let statsItemTag = 2
     private static let pauseItemTag = 3
-    private static let dynamicAnchorTag = 4
-    // Dynamic items carry this tag so they can be cleared before each rebuild.
-    private static let dynamicItemTag = 99
-
     private func updateStatsItem() {
-        statusItem.menu?.item(withTag: 2)?.title = "Переключений: \(SettingsStore.shared.switchCount)"
+        statusItem?.menu?.item(withTag: 2)?.title = "Переключений: \(SettingsStore.shared.switchCount)"
     }
 
     @objc private func openSettings() {
-        if settingsWindowController == nil {
+        if settingsWindowController?.window?.isVisible != true {
             settingsWindowController = SettingsWindowController()
         }
         // Briefly become a regular app so the window can take focus.
@@ -283,7 +273,7 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
 
     // MARK: - Components
 
-    private func setupComponents() {
+    func setupComponents() {
         layoutSwitcher = LayoutSwitcher()
 
         do {
@@ -292,8 +282,23 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
             showAlert(title: "Ошибка загрузки модели", message: error.localizedDescription)
         }
 
-        eventTap = EventTap()
+        // Resolve lazy resources outside the first keyboard callback.
+        _ = try? classifier?.classify(word: "hello")
+        if let classifier {
+            // Letter-key table (э х ж б ю ъ ё behind punctuation keys) from the
+            // user's real EN/RU sources — one TIS enumeration at launch.
+            let (enData, ruData) = layoutSwitcher.letterKeyLayoutData()
+            classifier.letterKeyTable = Classifier.buildLetterKeyTable(en: enData, ru: ruData)
+        }
+        if SettingsStore.shared.liveYo { _ = yoficator.yoify("еще") }
+        DispatchQueue.main.async { [weak self] in
+            _ = self?.isValidWord("да", language: .ru)
+            _ = self?.isValidWord("yes", language: .en)
+        }
+        eventTap = EventTap(layoutSwitcher: layoutSwitcher)
         eventTap.delegate = self
+        eventTap.review.read = { [weak self] in self?.paragraphTarget() }
+        eventTap.review.buffer = { [weak self] in self?.eventTap.reviewText ?? "" }
         // The tap is started by ensureAccessibilityAndStart() once permission exists.
     }
 
@@ -335,7 +340,7 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
         } catch {
             if !loggedTapStartFailure {
                 loggedTapStartFailure = true
-                DiagnosticLog.log("TAP start failed: \(error)")
+                DiagnosticLog.log("TAP start failed")
             }
         }
     }
@@ -358,17 +363,23 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
         sound.play()
     }
 
-    private func frontApp() -> String {
+    var frontApp: () -> String = {
         NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "?"
     }
 
     /// Whether `word` is a recognized word in `language`, per the system spellchecker.
+    private var spellingCache: [String: Bool] = [:]
     private func isValidWord(_ word: String, language: Language) -> Bool {
+        let key = language.short + word
+        if let cached = spellingCache[key] { return cached }
         let tag = spellCheckerLanguages[language] ?? language.short
         let range = NSSpellChecker.shared.checkSpelling(
             of: word, startingAt: 0, language: tag, wrap: false,
             inSpellDocumentWithTag: 0, wordCount: nil)
-        return range.location == NSNotFound
+        let valid = range.location == NSNotFound
+        if spellingCache.count >= 256 { spellingCache.removeAll(keepingCapacity: true) }
+        spellingCache[key] = valid
+        return valid
     }
 
     private func showAlert(title: String, message: String) {
@@ -379,11 +390,148 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
         alert.runModal()
     }
 
-    // MARK: - AX introspection (diagnostics only)
+    // MARK: - Focus and text replacement
+
+    /// Chromium renderers can expose a window before their editing subtree.
+    /// Request accessibility only for the active Electron process, never by
+    /// traversing other windows or reading unrelated controls.
+    private func reviewField() -> AXUIElement? {
+        guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
+        let pid = app.processIdentifier
+        func belongsToApp(_ field: AXUIElement) -> Bool {
+            var owner: pid_t = 0
+            return AXUIElementGetPid(field, &owner) == .success && owner == pid
+        }
+        let first = axFocusedElement()
+        if let first, belongsToApp(first),
+           let role = axString(first, kAXRoleAttribute), Self.axTextRoles.contains(role) { return first }
+        let application = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(application, 0.1)
+        if accessibilityProcess != pid,
+           let framework = app.bundleURL?.appendingPathComponent("Contents/Frameworks/Electron Framework.framework"),
+           FileManager.default.fileExists(atPath: framework.path) {
+            accessibilityProcess = pid
+            let status = AXUIElementSetAttributeValue(application, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+            DiagnosticLog.log("REVIEW electron accessibility status=\(status.rawValue)")
+        }
+        var raw: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(application, kAXFocusedUIElementAttribute as CFString, &raw)
+        guard status == .success, let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else {
+            DiagnosticLog.log("REVIEW focus unavailable status=\(status.rawValue)")
+            return nil
+        }
+        let active = raw as! AXUIElement
+        return belongsToApp(active) ? active : nil
+    }
+
+    private func paragraphTarget() -> ParagraphTarget? {
+        func fallback(_ reason: String) -> ParagraphTarget? {
+            DiagnosticLog.log("REVIEW fallback reason=\(reason)")
+            return eventTap.review.bufferedTarget()
+        }
+        guard let field = reviewField() else { return fallback("focus") }
+        AXUIElementSetMessagingTimeout(field, 0.08)
+        guard axString(field, kAXSubroleAttribute) != "AXSecureTextField" else {
+            DiagnosticLog.log("REVIEW skip secure")
+            return nil
+        }
+        guard let role = axString(field, kAXRoleAttribute), Self.axTextRoles.contains(role) else {
+            return fallback("role")
+        }
+        guard let initial = selectionOf(field) else { return fallback("caret") }
+        guard initial.length == 0 else {
+            DiagnosticLog.log("REVIEW skip selection")
+            return nil
+        }
+        func snapshot() -> ReviewParagraph? {
+            guard let active = reviewField(), CFEqual(active, field),
+                  axString(field, kAXSubroleAttribute) != "AXSecureTextField",
+                  let selection = selectionOf(field), selection.length == 0,
+                  let value = axString(field, kAXValueAttribute) else { return nil }
+            return ReviewParagraph(value as NSString, selection: selection)
+        }
+        guard let original = snapshot() else { return fallback("text") }
+        func writable(_ attribute: String) -> Bool {
+            var allowed = DarwinBoolean(false)
+            return AXUIElementIsAttributeSettable(field, attribute as CFString, &allowed) == .success && allowed.boolValue
+        }
+        // Some single-line browser fields support only whole-value AX writes.
+        // Never use that route on a document or part of a field.
+        func wholeField() -> Bool {
+            guard self.axString(field, kAXRoleAttribute) == "AXTextField",
+                  original.range.location == 0, self.axString(field, kAXValueAttribute) == original.text
+            else { return false }
+            return writable(kAXValueAttribute)
+        }
+        let replaceSelection = writable(kAXSelectedTextAttribute)
+        guard writable(kAXSelectedTextRangeAttribute), replaceSelection || wholeField() else { return fallback("write") }
+        var caret = CFRange(location: original.caret, length: 0)
+        var raw: CFTypeRef?
+        var bounds = CGRect.zero
+        if let position = AXValueCreate(.cfRange, &caret),
+           AXUIElementCopyParameterizedAttributeValue(field, kAXBoundsForRangeParameterizedAttribute as CFString,
+                                                       position, &raw) == .success,
+           let raw, CFGetTypeID(raw) == AXValueGetTypeID() {
+            _ = AXValueGetValue(raw as! AXValue, .cgRect, &bounds)
+        }
+        return ParagraphTarget(paragraph: original, anchor: bounds.height > 0 ? bounds : nil, field: field,
+                               isCurrent: { snapshot() == original }) { [weak self] result, newCaret in
+            guard let self, snapshot() == original else { return false }
+            if replaceSelection {
+                guard self.select(original.range, in: field) else { return false }
+                let oldCaret = NSRange(location: original.caret, length: 0)
+                guard let focused = self.reviewField(), CFEqual(focused, field),
+                      self.selectionOf(field) == original.range,
+                      self.axString(field, kAXSelectedTextAttribute) == original.text,
+                      AXUIElementSetAttributeValue(field, kAXSelectedTextAttribute as CFString,
+                                                   result as CFString) == .success else {
+                    if self.selectionOf(field) == original.range { _ = self.select(oldCaret, in: field) }
+                    return false
+                }
+            } else {
+                guard wholeField(), AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString,
+                                                                 result as CFString) == .success else { return false }
+            }
+            guard let active = self.reviewField(), CFEqual(active, field),
+                  let value = self.axString(field, kAXValueAttribute),
+                  ReviewParagraph(value as NSString, selection: NSRange(location: newCaret, length: 0))?.text == result
+            else { return false }
+            return self.select(NSRange(location: newCaret, length: 0), in: field)
+        }
+    }
+
+    /// Snapshot the paragraph once. Revalidate only if a pair needs rewriting.
+    lazy var readQuoteTarget: (String) -> QuoteTarget? = { [weak self] tail in
+        guard let self else { return nil }
+        guard let caret = self.axCaret() else {
+            // A keystroke tail can choose a closing mark, but cannot prove
+            // where the cursor is. Never backspace over unverified text.
+            return QuoteTarget(prefix: tail, replace: { _ in false })
+        }
+        guard caret.length == 0 else { return nil }
+        let selection = NSRange(location: caret.caret, length: 0)
+        let start = caret.value.paragraphRange(for: selection).location
+        let prefix = caret.value.substring(with: NSRange(location: start, length: caret.caret - start))
+        return QuoteTarget(prefix: prefix) { [weak self] edit in
+            guard let self, let current = self.axCaret(),
+                  let range = edit.verifiedRange(in: current.value, sameField: CFEqual(current.element, caret.element),
+                                                 originalCaret: caret.caret, caret: current.caret,
+                                                 selectionLength: current.length),
+                  self.select(range, in: current.element) else { return false }
+            guard let active = self.axFocusedElement(), CFEqual(active, current.element),
+                  self.selectionOf(active) == range,
+                  self.axString(active, kAXSelectedTextAttribute) == edit.source else {
+                if self.selectionOf(current.element) == range { _ = self.select(selection, in: current.element) }
+                return false
+            }
+            self.layoutSwitcher.replaceSelection(with: edit.result)
+            return true
+        }
+    }
 
     /// The AX-focused element system-wide, or nil. Accessibility permission is
     /// already required for the tap, so this is just API calls.
-    private func axFocusedElement() -> AXUIElement? {
+    var axFocusedElement: () -> AXUIElement? = {
         var focused: CFTypeRef?
         guard AXUIElementCopyAttributeValue(AXUIElementCreateSystemWide(),
                                             kAXFocusedUIElementAttribute as CFString,
@@ -401,49 +549,171 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
         return value as? String
     }
 
-    /// Replaces the last word via the Accessibility API — an atomic text edit with
-    /// no synthetic keystrokes. Spotlight-class fields deterministically drop one
-    /// backspace from a synthetic burst regardless of pacing; this sidesteps the
-    /// keyboard path entirely. Returns false (caller falls back to backspaces) on
-    /// any mismatch, so it never corrupts a field it can't reason about.
-    /// The separator is intentionally left untouched: whether it already landed in
-    /// the value or arrives right after as pass-through, replacing only `original`
-    /// yields the correct result and avoids the separator-ordering race.
-    private func axReplaceLastWord(original: String, corrected: String, separator: Character?) -> Bool {
-        guard let element = axFocusedElement(),
-              let value = axString(element, kAXValueAttribute) else { return false }
+    private func selectionOf(_ element: AXUIElement) -> NSRange? {
+        var raw: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &raw) == .success,
+              let raw, CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+        var range = CFRange()
+        guard AXValueGetValue(raw as! AXValue, .cfRange, &range) else { return nil }
+        return NSRange(location: range.location, length: range.length)
+    }
 
-        // AX ranges are UTF-16; NSString gives matching length/substring semantics.
-        let ns = value as NSString
+    private func select(_ range: NSRange, in element: AXUIElement) -> Bool {
+        var r = CFRange(location: range.location, length: range.length)
+        guard let value = AXValueCreate(.cfRange, &r) else { return false }
+        return AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, value) == .success
+    }
 
-        var rangeValue: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &rangeValue) == .success,
-              let raw = rangeValue, CFGetTypeID(raw) == AXValueGetTypeID() else { return false }
-        var selection = CFRange()
-        guard AXValueGetValue(raw as! AXValue, .cfRange, &selection) else { return false }
-        // A selection's end is the caret; a plain caret has length 0.
-        let caret = selection.location + selection.length
-        let originalLen = (original as NSString).length
+    /// During automatic correction the physical separator is still pending.
+    /// A manual correction after a word must replace the existing separator too.
+    private func replaceWord(_ original: String, with corrected: String, separator: Character?,
+                             target: Language, automatic: Bool,
+                             undo: Bool = false,
+                             prefix: (source: String, result: String)? = nil,
+                             flexibleLeading: Bool = false,
+                             record: ((String, String) -> Void)? = nil) -> Bool {
+        let started = ProcessInfo.processInfo.systemUptime
+        defer {
+            let micros = Int((ProcessInfo.processInfo.systemUptime - started) * 1_000_000)
+            DiagnosticLog.log("EDIT milliseconds=\(micros / 1000)")
+            DispatchQueue.main.async {
+                SettingsStore.shared.count(.edits)
+                SettingsStore.shared.count(.editMicros, by: micros)
+            }
+        }
+        let element = axFocusedElement()
+        var pid: pid_t = 0
+        let owner = element.flatMap { field -> String? in
+            guard AXUIElementGetPid(field, &pid) == .success else { return nil }
+            return NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+        } ?? frontApp()
+        let slow = Self.slowInjectionApps.contains(owner)
+        let web = owner.hasPrefix("com.apple.Safari") || owner.hasPrefix("com.google.Chrome")
+            || ["org.mozilla.firefox", "company.thebrowser.Browser", "com.microsoft.edgemac",
+                "com.brave.Browser"].contains(owner)
+        if let element { AXUIElementSetMessagingTimeout(element, 0.08) }
+        let role = element.flatMap { axString($0, kAXRoleAttribute) } ?? "?"
+        DiagnosticLog.log("FOCUS \(owner)/\(role)")
+        var (expected, output) = WordEdit.strings(original: original, corrected: corrected,
+                                                  separator: separator, automatic: automatic)
 
-        // Locate `original` right before the caret, tolerating that the just-typed
-        // separator may or may not have landed in `value` yet.
-        let targetRange: CFRange
-        if caret >= originalLen,
-           ns.substring(with: NSRange(location: caret - originalLen, length: originalLen)) == original {
-            targetRange = CFRange(location: caret - originalLen, length: originalLen)
-        } else if separator != nil, caret - 1 >= originalLen,
-                  ns.substring(with: NSRange(location: caret - 1 - originalLen, length: originalLen)) == original {
-            targetRange = CFRange(location: caret - 1 - originalLen, length: originalLen)
-        } else {
-            return false
+        // Every destructive injection is logged with its payload (verbose mode).
+        func logReplace() {
+            DiagnosticLog.verbose("REPLACE del=\(expected.utf16.count) insert=\"\(output)\" target=\(target.short)")
         }
 
-        var mutableRange = targetRange
-        guard let axRange = AXValueCreate(.cfRange, &mutableRange) else { return false }
-        guard AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, axRange) == .success,
-              AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString, corrected as CFString) == .success else {
-            return false
+        let generation = eventTap.inputGeneration
+        var knownSelection: NSRange?
+        var knownValue: NSString?
+        var inserted = corrected
+        let phrase = original.contains(" ")
+        var editStart: Int?
+        func recordAutomaticEdit(includingSeparator: Bool) {
+            guard automatic else { return }
+            // Early correction already updates the in-flight word in EventTap.
+            if let separator {
+                eventTap.reflectReviewEdit(source: expected, result: inserted, separator: separator)
+            }
+            eventTap.didReplaceCompletedWord(inserted, includingSeparator: includingSeparator)
+            record?(expected, inserted)
         }
+        func finish(includingSeparator: Bool) -> Bool {
+            logReplace()
+            layoutSwitcher.switchTo(target)
+            recordAutomaticEdit(includingSeparator: includingSeparator)
+            scheduleReplacementVerify(field: element, expected: output, start: editStart)
+            return true
+        }
+
+        if let field = element, ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(role) {
+            let subrole = axString(field, kAXSubroleAttribute)
+            guard subrole != "AXSecureTextField" else { return false }
+            let selection = selectionOf(field)
+            let snapshot = axString(field, kAXValueAttribute) as NSString?
+            knownSelection = selection
+            knownValue = snapshot
+            if let selection, let value = snapshot {
+                let completion = slow || role == "AXComboBox" || role == "AXSearchField" || subrole == "AXSearchField"
+                guard let range = WordEdit.range(in: value, selection: selection, expected: expected,
+                                                allowCompletion: completion,
+                                                flexibleLeadingQuote: flexibleLeading),
+                      let focused = axFocusedElement(), CFEqual(focused, field) else {
+                    SettingsStore.shared.count(.declined)
+                    DiagnosticLog.log("REPLACE skipped: caret or focus mismatch")
+                    return false
+                }
+                var selectedRange = range
+                if let prefix, selection.length == 0 {
+                    let source = prefix.source + " " + original
+                    if WordEdit.matchesPhrase(source, in: value, caret: selection.location) {
+                        selectedRange = NSRange(location: selection.location - source.utf16.count,
+                                                length: source.utf16.count)
+                    }
+                }
+                editStart = range.location
+                if slow || web || phrase || selection.length > 0 || selectedRange != range {
+                    if select(selectedRange, in: field) {
+                        let range = selectedRange
+                        if let prefix, range.location != editStart {
+                            expected = prefix.source + " " + expected
+                            inserted = prefix.result + " " + inserted
+                            output = prefix.result + " " + output
+                            editStart = range.location
+                        }
+                        // Never issue a second destructive edit after changing the selection.
+                        guard selectionOf(field) == range,
+                              axString(field, kAXSelectedTextAttribute).map({ $0 == value.substring(with: range) }) ?? true,
+                              let current = axFocusedElement(),
+                              CFEqual(current, field) else {
+                            _ = select(selection, in: field)
+                            return false
+                        }
+                        if slow {
+                            let text = automatic ? inserted : output
+                            let status = AXUIElementSetAttributeValue(field, kAXSelectedTextAttribute as CFString,
+                                                                       text as CFString)
+                            if status == .success {
+                                DiagnosticLog.log("AXREPLACE ok")
+                                return finish(includingSeparator: separator == nil)
+                            }
+                            guard status == .attributeUnsupported || status == .notImplemented ||
+                                  status == .illegalArgument, selectionOf(field) == range,
+                                  let active = axFocusedElement(), CFEqual(active, field) else {
+                                _ = select(selection, in: field)
+                                return false
+                            }
+                        }
+                        // One input event keeps browser input handlers in the edit path.
+                        layoutSwitcher.replaceSelection(with: output)
+                        DiagnosticLog.log("REPLACE selection")
+                        return finish(includingSeparator: true)
+                    }
+                    guard selection.length == 0, selectionOf(field) == selection else { return false }
+                }
+            } else if (selection?.length ?? 0) > 0 || (selection?.location ?? Int.max) < expected.utf16.count
+                        || (snapshot?.length ?? Int.max) < expected.utf16.count {
+                return false
+            }
+        }
+
+        guard generation == eventTap.inputGeneration, !phrase || undo else { return false }
+        if automatic, let prefix, eventTap.precedingLetter == prefix.source,
+           let pair = WordEdit.bufferedPhrase(prefix: prefix, word: original, corrected: corrected,
+                                              selection: knownSelection, value: knownValue) {
+            (expected, output) = WordEdit.strings(original: pair.source, corrected: pair.result,
+                                                  separator: separator, automatic: true)
+            inserted = pair.result
+            DiagnosticLog.log("CONTEXT buffered")
+        }
+        // Custom editors may expose no AX text. Preserve their keyboard path.
+        if let element {
+            guard let current = axFocusedElement(), CFEqual(current, element) else { return false }
+        }
+        logReplace()
+        layoutSwitcher.replaceLastWord(original: expected, corrected: output,
+                                       targetLayout: target, slowInjection: slow)
+        recordAutomaticEdit(includingSeparator: true)
+        scheduleReplacementVerify(field: element, expected: output, start: editStart)
         return true
     }
 
@@ -468,12 +738,8 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
     private func axCaret() -> (element: AXUIElement, value: NSString, caret: Int, length: Int)? {
         guard let element = axFocusedElement(),
               let value = axString(element, kAXValueAttribute) else { return nil }
-        var rangeValue: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &rangeValue) == .success,
-              let raw = rangeValue, CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
-        var selection = CFRange()
-        guard AXValueGetValue(raw as! AXValue, .cfRange, &selection) else { return nil }
-        return (element, value as NSString, selection.location + selection.length, selection.length)
+        guard let selection = selectionOf(element), WordEdit.valid(selection, in: value as NSString) else { return nil }
+        return (element, value as NSString, NSMaxRange(selection), selection.length)
     }
 
     /// Converts the last `wordCount` whitespace-delimited words before the caret via
@@ -512,7 +778,7 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
             return false
         }
         layoutSwitcher.switchTo(dominantLayout(of: after))
-        DiagnosticLog.log("CONVERTTYPED n=\(wordCount) \"\(before.suffix(40))\"→\"\(after.suffix(40))\"")
+        DiagnosticLog.log("CONVERTTYPED")
         return true
     }
 
@@ -522,71 +788,23 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
         return !(Character(scalar).isLetter || Character(scalar).isNumber)
     }
 
-    /// AX-first replacement for slow fields: try the atomic edit, log which path
-    /// ran, and on success still `switchTo` the target so subsequent typing is in
-    /// the right layout (the AX edit itself is layout-independent). Returns true
-    /// only when AX handled it; false means the caller must use the backspace path.
-    private func tryAXReplace(original: String, corrected: String,
-                              separator: Character?, targetLayout: Language) -> Bool {
-        if axReplaceLastWord(original: original, corrected: corrected, separator: separator) {
-            DiagnosticLog.log("AXREPLACE ok \"\(original)\"→\"\(corrected)\"")
-            layoutSwitcher.switchTo(targetLayout)
-            return true
-        }
-        DiagnosticLog.log("AXREPLACE fail → backspaces")
-        return false
-    }
-
-    /// Bundle ID of the process owning the AX-focused element, or nil. Always-on
-    /// (never gated behind logging): this is how Spotlight is detected, since
-    /// NSWorkspace.frontmostApplication does not change for overlays.
-    private func focusedProcessBundleID() -> String? {
-        guard let element = axFocusedElement() else { return nil }
-        var pid: pid_t = 0
-        guard AXUIElementGetPid(element, &pid) == .success else { return nil }
-        return NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
-    }
-
-    /// "<bundleID>/<role>" of the AX-focused element, "?" parts when unavailable.
-    /// NSWorkspace's frontmost app misses overlays (Spotlight!), so this is the
-    /// only reliable record of where injected events actually land.
-    private func focusedFieldInfo() -> String {
-        guard let element = axFocusedElement() else { return "?" }
-        var pid: pid_t = 0
-        let bundleID = AXUIElementGetPid(element, &pid) == .success
-            ? (NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? "?") : "?"
-        let role = axString(element, kAXRoleAttribute) ?? "?"
-        return "\(bundleID)/\(role)"
-    }
-
-    /// Whether the currently focused field needs paced injection (Spotlight-class).
-    /// Must work with logging OFF — the slow decision is behaviour, not diagnostics.
-    private func focusNeedsSlowInjection() -> Bool {
-        focusedProcessBundleID().map(Self.slowInjectionApps.contains) ?? false
-    }
-
-    /// FOCUS lines only around replacements — per-word would be noise. The guard
-    /// is hoisted here so the AX round-trip never runs while logging is off.
-    private func logFocusForReplacement() {
-        guard SettingsStore.shared.diagnosticLogging else { return }
-        DiagnosticLog.log("FOCUS \(focusedFieldInfo())")
-    }
-
-    /// Reads the focused field back shortly after an injection, once the synthetic
-    /// events have been processed. This is the ground truth of what the field
-    /// actually contains — the only way to catch a target that swallowed part of
-    /// the replacement (e.g. Spotlight dropping a backspace: "pзаметки").
-    private func scheduleReplacementVerify() {
-        guard SettingsStore.shared.diagnosticLogging else { return }
+    /// Do not attribute a later keystroke or another field's value to this edit.
+    private func scheduleReplacementVerify(field: AXUIElement?, expected: String, start: Int?) {
+        guard SettingsStore.shared.diagnosticLogging, let field, let start else { return }
+        let generation = eventTap.inputGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-            guard let self, let element = self.axFocusedElement(),
-                  let value = self.axString(element, kAXValueAttribute) else {
-                DiagnosticLog.log("VERIFY value=?")
+            guard let self, self.eventTap.inputGeneration == generation,
+                  let focused = self.axFocusedElement(), CFEqual(field, focused),
+                  let selection = self.selectionOf(field),
+                  let value = self.axString(field, kAXValueAttribute) as NSString? else {
+                DiagnosticLog.log("VERIFY unavailable")
                 return
             }
-            // Tail only: fields can hold huge text and the replacement zone is
-            // at the end.
-            DiagnosticLog.log("VERIFY value=\"\(value.suffix(40))\"")
+            let matched = WordEdit.range(in: value, selection: selection, expected: expected,
+                                         allowCompletion: true)?.location == start
+            let tail = value.length > 40 ? value.substring(from: value.length - 40) : (value as String)
+            DiagnosticLog.verbose("VERIFY value=\"\(tail.replacingOccurrences(of: "\n", with: "\\n"))\"")
+            DiagnosticLog.log("VERIFY matched=\(matched)")
         }
     }
 }
@@ -599,81 +817,6 @@ extension LinotypeApp: NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         setupLoginItem()
         updateMenuState()
-        rebuildDynamicMenuItems(in: menu)
-    }
-
-    /// Removes the previous dynamic items and inserts fresh ones just above the
-    /// dynamic anchor separator, so opening the menu repeatedly never duplicates.
-    private func rebuildDynamicMenuItems(in menu: NSMenu) {
-        for item in menu.items where item.tag == Self.dynamicItemTag {
-            menu.removeItem(item)
-        }
-        guard let anchor = menu.item(withTag: Self.dynamicAnchorTag) else { return }
-        var index = menu.index(of: anchor)  // insert before the anchor separator
-
-        func insert(_ item: NSMenuItem) {
-            item.tag = Self.dynamicItemTag
-            menu.insertItem(item, at: index)
-            index += 1
-        }
-
-        // Pending suggestions: an offer to remember a repeatedly-fixed word.
-        let suggestions = SettingsStore.shared.pendingSuggestions
-        if !suggestions.isEmpty {
-            for word in suggestions.keys.sorted() {
-                let lang = suggestions[word] == "ru" ? "РУ" : "EN"
-                let item = NSMenuItem(title: "Добавить в словарь: «\(word)» → \(lang)",
-                                      action: #selector(acceptSuggestionItem(_:)), keyEquivalent: "")
-                item.representedObject = word
-                // Submenu with a "don't suggest" escape hatch.
-                let sub = NSMenu()
-                let dismiss = NSMenuItem(title: "Не предлагать", action: #selector(dismissSuggestionItem(_:)), keyEquivalent: "")
-                dismiss.representedObject = word
-                sub.addItem(dismiss)
-                item.submenu = sub
-                insert(item)
-            }
-            insert(.separator())
-        }
-
-        // Recent corrections: one click teaches "leave this word alone".
-        let recentsHeader = NSMenuItem(title: "Недавние исправления", action: nil, keyEquivalent: "")
-        let recentsSub = NSMenu()
-        if recentCorrections.isEmpty {
-            let empty = NSMenuItem(title: "—", action: nil, keyEquivalent: "")
-            empty.isEnabled = false
-            recentsSub.addItem(empty)
-        } else {
-            for correction in recentCorrections.reversed() {  // newest first
-                let item = NSMenuItem(title: "«\(correction.original)» → «\(correction.corrected)»",
-                                      action: #selector(keepRecentCorrection(_:)), keyEquivalent: "")
-                item.representedObject = correction.original
-                item.target = self
-                recentsSub.addItem(item)
-            }
-        }
-        recentsHeader.submenu = recentsSub
-        insert(recentsHeader)
-        insert(.separator())
-    }
-
-    @objc private func acceptSuggestionItem(_ sender: NSMenuItem) {
-        guard let word = sender.representedObject as? String else { return }
-        SettingsStore.shared.acceptSuggestion(word)
-        NotificationCenter.default.post(name: .linotypeSettingsChanged, object: nil)
-        hud.show("＋")
-    }
-
-    @objc private func dismissSuggestionItem(_ sender: NSMenuItem) {
-        guard let word = sender.representedObject as? String else { return }
-        SettingsStore.shared.dismissSuggestion(word)
-    }
-
-    @objc private func keepRecentCorrection(_ sender: NSMenuItem) {
-        guard let word = sender.representedObject as? String else { return }
-        SettingsStore.shared.learnKeep(word)
-        NotificationCenter.default.post(name: .linotypeSettingsChanged, object: nil)
-        hud.show("✓")
     }
 }
 
@@ -683,97 +826,158 @@ extension LinotypeApp: EventTapDelegate {
 
     // The delegate runs on the main run loop (the tap source is on main). CoreML
     // inference is fast (<1 ms) and TIS APIs (layout) MUST run on main — so all of
-    // this stays synchronous here; nothing is dispatched off-main.
+    // text edits stay synchronous. UI and statistics can wait until the tap returns.
+
+    func eventTap(_ tap: EventTap, earlyWord word: String) -> String? {
+        guard isEnabled, let classifier else { return nil }
+        let current = layoutSwitcher.currentLayout
+        let speedFloor = tap.quickTyping ? 0.99 : 0.992
+        guard let corrected = classifier.earlyCorrection(word, current: current, minimum: speedFloor, policy: tap.policy),
+              !Personalization.shared.protectPrefix(classifier.latinKey(word, current: current), current: current)
+        else { return nil }
+        // The last physical key has not reached the field yet.
+        guard replaceWord(String(word.dropLast()), with: corrected, separator: nil,
+                          target: current.opposite, automatic: true) else { return nil }
+        lastCorrection = (word, corrected, nil, current, Date(), tap.inputGeneration)
+        SettingsStore.shared.count(.early)
+        DiagnosticLog.log("EARLY")
+        DiagnosticLog.verbose("EARLY \"\(word)\"→\"\(corrected)\"")
+        announceSwitch(current.opposite)
+        return corrected
+    }
+
+    // Once typing continues after an early edit, undo and learning belong to
+    // the completed word, not just the first four or five letters.
+    func eventTap(_ tap: EventTap, finishedEarly word: String, source: String, separator: Character) {
+        guard let classifier, let from = TypingPolicy.script(source),
+              TypingPolicy.script(word) == from.opposite, word.count <= 40 else { return }
+        let parts = classifier.splitToken(word, current: from.opposite)
+        let original = classifier.correct(word: parts.word, targetLayout: from) + parts.suffix
+        guard original.hasPrefix(source) else { return }
+        var result = word
+        if SettingsStore.shared.liveYo, let yo = yoficator.yoify(parts.word),
+           replaceWord(word, with: yo + parts.suffix, separator: separator, target: from.opposite, automatic: true) {
+            result = yo + parts.suffix
+        }
+        lastCorrection = (original, result, separator, from, Date(), tap.inputGeneration)
+        noteAutoCorrection(original: original, corrected: result, from: from, to: from.opposite)
+    }
 
     func eventTap(_ tap: EventTap, didCompleteWord word: String, separator: Character) {
         guard isEnabled, let classifier else { return }
-        // Every silent decision path must be visible in the log — an unlogged
-        // exception skip once cost hours of diagnosis.
-        if SettingsStore.shared.isWordExcluded(word) {
-            DiagnosticLog.log("WORD \"\(word)\" SKIP exception app=\(frontApp())")
-            return
-        }
-
         let current = layoutSwitcher.currentLayout
-
-        // Personal dictionary overrides the model for words the user taught.
-        if let forced = SettingsStore.shared.learnedLanguage(for: word) {
-            DiagnosticLog.log("WORD \"\(word)\" forced=\(forced.short) cur=\(current.short) app=\(frontApp())")
-            if forced != current {
-                var corrected = classifier.correct(word: word, targetLayout: forced)
-                if SettingsStore.shared.smartYo, let yo = yoficator.yoify(corrected) { corrected = yo }
-                let slow = focusNeedsSlowInjection()
-                logFocusForReplacement()
-                // Slow (Spotlight-class) fields: atomic AX edit first, backspaces only if it fails.
-                if !(slow && tryAXReplace(original: word, corrected: corrected,
-                                          separator: separator, targetLayout: forced)) {
-                    layoutSwitcher.replaceLastWord(original: word, corrected: corrected,
-                                                   separator: separator, targetLayout: forced, slowInjection: slow)
-                }
-                scheduleReplacementVerify()
-                lastCorrection = (word, corrected, separator, current, Date(), tap.inputGeneration)
-                noteAutoCorrection(original: word, corrected: corrected, from: current, to: forced)
-                announceSwitch(forced)
+        let parts = classifier.splitToken(word, current: current)
+        if !tap.policy.permits(word) {
+            if current == .ru, SettingsStore.shared.liveYo, let yo = yoficator.yoify(parts.word),
+               replaceWord(word, with: yo + parts.suffix, separator: separator, target: current, automatic: true) {
+                lastCorrection = (word, yo + parts.suffix, separator, current, Date(), tap.inputGeneration)
             }
             return
         }
+        let learning = Personalization.shared
+        let preferred = learning.preference(classifier.latinKey(parts.word, current: current), previous: tap.feedbackContext)
+        let bias = learning.bias(app: tap.activeApp, target: current.opposite)
 
-        guard let (lang, confidence) = try? classifier.classify(word: word) else { return }
-        let needSwitch = (lang != current && confidence >= SettingsStore.shared.confidenceThreshold)
-        DiagnosticLog.log("WORD \"\(word)\" lang=\(lang.short) conf=\(String(format: "%.2f", confidence)) cur=\(current.short) need=\(needSwitch) app=\(frontApp())")
+        // The token itself starts with a dual-key symbol ('nj, ;t, ,skj): blind-
+        // typed EN it may begin with a RU letter, so try the whole-token reading
+        // before the model — short candidates never clear the model threshold.
+        if current == .en, !tap.policy.protectedToken, word.count >= 2,
+           let candidate = classifier.leadingKeyWord(word, current: .en) {
+            let resolved = SettingsStore.shared.liveYo
+                ? yoficator.yoify(candidate) ?? candidate : candidate
+            if replaceWord(word, with: resolved, separator: separator, target: .ru, automatic: true,
+                           flexibleLeading: true,
+                           record: { source, result in
+                self.lastCorrection = (source, result, separator, current, Date(), tap.inputGeneration)
+            }) {
+                DiagnosticLog.verbose("WORD \"\(word)\" leading-key=\(word.first!) branch=a ru=\(resolved) cur=\(current.short) decision=true")
+                DiagnosticLog.log("WORD decision=true")
+                noteAutoCorrection(original: word, corrected: resolved, from: current, to: .ru)
+                announceSwitch(.ru)
+                return
+            }
+        }
 
-        if needSwitch {
-            var corrected = classifier.correct(word: word, targetLayout: lang)
+        guard let decision = classifier.decision(word, current: current, policy: tap.policy,
+                                                 base: 0.85, preference: preferred, bias: bias) else {
+            DiagnosticLog.verbose("WORD skip \"\(word)\" reason=no-decision")
+            return
+        }
+        let lang = current.opposite
+        let confidence = decision.confidence
+        // lang= is the classifier's own verdict, not the target layout; src=
+        // names the evidence that made the call (model vs lexicon vs context).
+        DiagnosticLog.verbose("WORD \"\(word)\" lang=\(decision.modelLanguage.short) conf=\(String(format: "%.2f", confidence)) cur=\(current.short) decision=\(decision.switchLayout) src=\(decision.evidence)")
+        DiagnosticLog.log("WORD decision=\(decision.switchLayout)")
+
+        if decision.switchLayout {
+            var corrected = decision.stem
 
             // The model is overconfident on short out-of-vocabulary garbage; if the
             // result isn't a real word in the target language, a correction would
             // make things worse than leaving the typo alone.
-            if word.count <= 4, !isValidWord(corrected, language: lang) {
-                DiagnosticLog.log("WORD \"\(word)\" VETO corrected=\"\(corrected)\" not in \(lang.short) dict")
+            if !decision.trusted, corrected.count <= 4, !isValidWord(corrected, language: lang) {
+                DiagnosticLog.log("WORD veto")
                 return
             }
 
             // Apply ёфикация after the switch too: "tot" → "еще" → "ещё".
-            if SettingsStore.shared.smartYo, let yo = yoficator.yoify(corrected) { corrected = yo }
-            let slow = focusNeedsSlowInjection()
-            logFocusForReplacement()
-            // Slow (Spotlight-class) fields: atomic AX edit first, backspaces only if it fails.
-            if !(slow && tryAXReplace(original: word, corrected: corrected,
-                                      separator: separator, targetLayout: lang)) {
-                layoutSwitcher.replaceLastWord(original: word, corrected: corrected,
-                                               separator: separator, targetLayout: lang, slowInjection: slow)
+            if SettingsStore.shared.liveYo, let yo = yoficator.yoify(corrected) { corrected = yo }
+            corrected += decision.suffix
+            if let opener = tap.outerOpener, (opener == "«" && lang == .en || opener == "\"" && lang == .ru) {
+                // The separator is still held by the tap. Include a closing quote
+                // in the replacement itself so a single edit changes both marks.
+                let closes = separator == "»" || separator == "\""
+                let source = String(opener) + word
+                let result = (lang == .ru ? "«" : "\"") + corrected + (closes ? (lang == .ru ? "»" : "\"") : "")
+                let remaining: Character? = closes ? nil : separator
+                guard replaceWord(source, with: result, separator: remaining, target: lang,
+                                  automatic: true, flexibleLeading: true) else { return }
+                tap.updateQuoteEdit(original: source, replacement: result, separator: remaining)
+                let undo = source + (closes ? String(separator) : "")
+                lastCorrection = (undo, result, remaining, current, Date(), tap.inputGeneration)
+                noteAutoCorrection(original: word, corrected: corrected, from: current, to: lang)
+                announceSwitch(lang)
+                return
             }
-            scheduleReplacementVerify()
-            lastCorrection = (word, corrected, separator, current, Date(), tap.inputGeneration)
+            var context: (source: String, result: String)?
+            if lang == .ru, let letter = tap.precedingLetter,
+               let prefix = classifier.russianPrefix(letter, confidence: confidence) {
+                context = (letter, prefix)
+            }
+            guard replaceWord(word, with: corrected, separator: separator, target: lang,
+                              automatic: true, prefix: context, record: { source, result in
+                self.lastCorrection = (source, result, separator, current, Date(), tap.inputGeneration)
+            }) else { return }
             noteAutoCorrection(original: word, corrected: corrected, from: current, to: lang)
             announceSwitch(lang)
             return
         }
 
         // Correct layout: ёфикация only (silent).
-        if SettingsStore.shared.smartYo, let yo = yoficator.yoify(word) {
-            lastCorrection = nil
-            layoutSwitcher.replaceLastWord(original: word, corrected: yo,
-                                           separator: separator, targetLayout: current)
+        if SettingsStore.shared.liveYo, let yo = yoficator.yoify(parts.word) {
+            if replaceWord(word, with: yo + parts.suffix, separator: separator, target: current, automatic: true) {
+                lastCorrection = (word, yo + parts.suffix, separator, current, Date(), tap.inputGeneration)
+            }
         }
     }
 
     private func announceSwitch(_ lang: Language) {
-        SettingsStore.shared.incrementSwitchCount()
-        updateStatsItem()
-        hud.show(lang.hudLabel)
-        playSwitchSound()
+        DispatchQueue.main.async { [weak self] in
+            SettingsStore.shared.incrementSwitchCount()
+            self?.updateStatsItem()
+            self?.hud.show(lang.hudLabel)
+            self?.playSwitchSound()
+        }
     }
 
-    /// Records one auto-correction: the menu ring buffer plus persisted statistics.
+    /// Count successful automatic replacements without storing words.
     /// Called only from the two auto-switch branches, so manual switches and the
     /// silent ёфикация path never inflate the numbers.
     private func noteAutoCorrection(original: String, corrected: String, from: Language, to: Language) {
-        recentCorrections.append((original, corrected))
-        if recentCorrections.count > Self.maxRecentCorrections {
-            recentCorrections.removeFirst(recentCorrections.count - Self.maxRecentCorrections)
+        DispatchQueue.main.async {
+            SettingsStore.shared.recordCorrection(from: from, to: to, corrected: corrected)
         }
-        SettingsStore.shared.recordCorrection(from: from, to: to, corrected: corrected)
     }
 
     @discardableResult
@@ -782,56 +986,44 @@ extension LinotypeApp: EventTapDelegate {
         let dt = Date().timeIntervalSince(lastManualSwitchAt)
         // Ignore taps that arrive before the previous replacement has settled.
         guard dt > 0.12 else {
-            DiagnosticLog.log("MANUAL \"\(word)\" DEBOUNCED dt=\(String(format: "%.2f", dt))")
+            DiagnosticLog.log("DEBOUNCE")
             return nil
         }
         lastManualSwitchAt = Date()
 
-        // Right after an auto-correction the manual trigger just undoes it — and
-        // teaches the dictionary to leave that word alone next time. generation
+        // Undo is valid only for the same word and input generation. It
         // must still match: any keystroke or click since the correction means the
         // user is acting on new text, not undoing the old one, so fall through to
         // a genuine manual switch of the current word instead.
-        if let last = lastCorrection, last.generation == tap.inputGeneration,
+        if let last = lastCorrection, last.generation == tap.inputGeneration, word == last.corrected,
            Date().timeIntervalSince(last.at) < 5.0 {
             lastCorrection = nil
-            let slow = focusNeedsSlowInjection()
-            logFocusForReplacement()
-            // Slow (Spotlight-class) fields: atomic AX edit first, backspaces only if it fails.
-            if !(slow && tryAXReplace(original: last.corrected, corrected: last.original,
-                                      separator: last.separator, targetLayout: last.fromLayout)) {
-                layoutSwitcher.replaceLastWord(original: last.corrected, corrected: last.original,
-                                               separator: last.separator, targetLayout: last.fromLayout, slowInjection: slow)
+            let layoutBeforeUndo = layoutSwitcher.currentLayout
+            guard replaceWord(last.corrected, with: last.original, separator: last.separator,
+                              target: last.fromLayout, automatic: false, undo: true) else { return nil }
+            if last.fromLayout != layoutBeforeUndo {
+                let key = classifier.splitToken(last.original, current: last.fromLayout).word
+                Personalization.shared.feedback(latin: classifier.latinKey(key, current: last.fromLayout),
+                    prefer: last.fromLayout, previous: tap.feedbackContext, app: tap.activeApp, undo: true)
             }
-            scheduleReplacementVerify()
-            if SettingsStore.shared.adaptiveLearning { SettingsStore.shared.learnKeep(last.original) }
-            DiagnosticLog.log("MANUAL UNDO \"\(last.corrected)\"→\"\(last.original)\" app=\(frontApp())")
+            SettingsStore.shared.count(.undo)
+            DiagnosticLog.log("UNDO")
             hud.show(last.fromLayout.hudLabel)
             playSwitchSound()
             return last.original
         }
 
-        // A genuine manual switch. We intentionally do NOT auto-learn a forced
-        // layout here: it proved dangerous (one stray switch taught "привет"→en
-        // and then forced it every time). Only undo→keep learning remains.
+        // A single manual switch is evidence, never a permanent rule.
         let targetLayout = layoutSwitcher.currentLayout.opposite
-        let corrected = classifier.correct(word: word, targetLayout: targetLayout)
-        DiagnosticLog.log("MANUAL \"\(word)\"→\"\(corrected)\" \(targetLayout.short) sep=\(separator.map(String.init) ?? "·") app=\(frontApp())")
-        let slow = focusNeedsSlowInjection()
-        logFocusForReplacement()
-        // Slow (Spotlight-class) fields: atomic AX edit first, backspaces only if it fails.
-        if !(slow && tryAXReplace(original: word, corrected: corrected,
-                                  separator: separator, targetLayout: targetLayout)) {
-            layoutSwitcher.replaceLastWord(original: word, corrected: corrected,
-                                           separator: separator, targetLayout: targetLayout, slowInjection: slow)
-        }
-        scheduleReplacementVerify()
-        // Repeated identical manual fixes hint the user wants this word forced —
-        // note it (offer, never auto-add; surfaced via the menu).
-        if SettingsStore.shared.adaptiveLearning,
-           SettingsStore.shared.noteManualSwitch(original: word, layout: targetLayout) {
-            DiagnosticLog.log("SUGGEST \"\(word)\" → \(targetLayout.short)")
-        }
+        let parts = classifier.splitToken(word, current: targetLayout.opposite)
+        let converted = classifier.correct(word: parts.word, targetLayout: targetLayout)
+        let corrected = (SettingsStore.shared.liveYo ? yoficator.yoify(converted) ?? converted : converted) + parts.suffix
+        DiagnosticLog.log("MANUAL")
+        DiagnosticLog.verbose("MANUAL \"\(word)\"→\"\(corrected)\"")
+        guard replaceWord(word, with: corrected, separator: separator,
+                          target: targetLayout, automatic: false) else { return nil }
+        Personalization.shared.feedback(latin: classifier.latinKey(parts.word, current: targetLayout.opposite),
+            prefer: targetLayout, previous: tap.feedbackContext, app: tap.activeApp, undo: false)
         SettingsStore.shared.incrementSwitchCount()
         updateStatsItem()
         hud.show(targetLayout.hudLabel)
@@ -839,8 +1031,82 @@ extension LinotypeApp: EventTapDelegate {
         return corrected
     }
 
+    func quoteTarget(tail: String) -> QuoteTarget? {
+        readQuoteTarget(tail)
+    }
+
     func eventTap(_ tap: EventTap, substituteDeletingLast deleteCount: Int, with text: String) {
         layoutSwitcher.substitute(deleteCount: deleteCount, with: text)
+    }
+
+    /// A word follows a dual-key boundary (the quote key of ЙЦУКЕН). Three
+    /// readings, first match wins: (a) leading key + flipped tail is a lexicon
+    /// RU word → replace the whole token ("nj → Это); (b) quote key + a tail
+    /// that switches on its own → flip the tail and turn the raw " into the
+    /// opening mark ("ghbdtn → «привет); (c) no leading-key reading → false,
+    /// and the tap's normal quote/word rules apply ("Hello" stays "Hello").
+    func eventTap(_ tap: EventTap, leadingKeyWord word: String, leading: Character,
+                  context: String?, separator: Character) -> Bool {
+        guard isEnabled, let classifier, layoutSwitcher.currentLayout == .en,
+              !tap.policy.protectedToken, word.count >= 2 else { return false }
+        let token = String(leading) + word
+        // The same technical contexts the quote rules refuse — code,
+        // URLs, key paths — never get the leading-key reading.
+        let technical = Typography.unsafe((context ?? "") + token)
+
+        func finish(_ branch: String, corrected: String) {
+            DiagnosticLog.verbose("WORD \"\(token)\" leading-key=\(leading) branch=\(branch) ru=\(corrected) cur=en decision=true")
+            DiagnosticLog.log("WORD decision=true")
+            noteAutoCorrection(original: token, corrected: corrected, from: .en, to: .ru)
+            announceSwitch(.ru)
+        }
+        func record(_ start: Date) -> (String, String) -> Void {
+            return { source, result in
+                self.lastCorrection = (source, result, separator, .en, start, tap.inputGeneration)
+            }
+        }
+
+        if !technical, separator != "\"",
+           var candidate = classifier.leadingKeyWord(token, current: .en) {
+            if SettingsStore.shared.liveYo, let yo = yoficator.yoify(candidate) { candidate = yo }
+            let start = Date()
+            if replaceWord(token, with: candidate, separator: separator, target: .ru,
+                           automatic: true, flexibleLeading: true, record: record(start)) {
+                tap.updateQuoteEdit(original: token, replacement: candidate, separator: separator)
+                finish("a", corrected: candidate)
+                return true
+            }
+        }
+
+        if !technical, word == word.lowercased(), leading == "'" {
+            let preferred = Personalization.shared.preference(
+                classifier.latinKey(word, current: .en), previous: tap.feedbackContext)
+            let bias = Personalization.shared.bias(app: tap.activeApp, target: .ru)
+            if let decision = classifier.decision(word, current: .en, policy: tap.policy,
+                                                  base: 0.85, preference: preferred, bias: bias),
+               decision.switchLayout {
+                var stem = decision.stem
+                if SettingsStore.shared.liveYo, let yo = yoficator.yoify(stem) { stem = yo }
+                let corrected = stem + decision.suffix
+                // The tail proved Russian, so the quote opens a RU sentence even
+                // from the EN layout (nested depth still comes from the context).
+                let options = SettingsStore.shared
+                let opening = options.typographyMode == .live && options.smartQuotes
+                    ? String(Typography.quote(after: context ?? "", russian: true)) : String(leading)
+                let start = Date()
+                if replaceWord(token, with: opening + corrected, separator: separator,
+                               target: .ru, automatic: true, flexibleLeading: true,
+                               record: record(start)) {
+                    finish("b", corrected: opening + corrected)
+                    return true
+                }
+            }
+        }
+
+        if classifier.letterKeyTable[leading] != nil {
+            DiagnosticLog.verbose("WORD \"\(token)\" leading-key=\(leading) branch=c cur=en decision=false")
+        }
+        return false
     }
 
     func eventTapDidRequestConvertSelection(_ tap: EventTap) {
@@ -881,7 +1147,11 @@ extension LinotypeApp: EventTapDelegate {
     }
 
     func eventTapDidRequestSmartQuotes(_ tap: EventTap) {
-        convertSelection(transform: { self.quotify($0) }, hudLabel: "«»", sound: false)
+        convertSelection(transform: Typography.quoted, hudLabel: "«»", sound: false)
+    }
+
+    func eventTapDidRequestPlainPaste(_ tap: EventTap) {
+        pastePlainFromClipboard()
     }
 
     /// Copies the selection, applies `transform`, and pastes the result back,
@@ -890,134 +1160,189 @@ extension LinotypeApp: EventTapDelegate {
     private func convertSelection(transform: @escaping (String) -> String, hudLabel: String, sound: Bool) {
         DispatchQueue.main.async {
             let pb = NSPasteboard.general
-            let saved = pb.string(forType: .string)
+            let saved = ClipboardSnapshot(pb)
             let savedChange = pb.changeCount
+            let generation = self.eventTap.inputGeneration
+            let app = self.frontApp()
+            let field = self.axFocusedElement()
+            let range = field.flatMap(self.selectionOf)
 
             self.layoutSwitcher.sendCommand(keyCode: 0x08)  // ⌘C
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
                 guard pb.changeCount != savedChange,
-                      let selected = pb.string(forType: .string), !selected.isEmpty else {
-                    // ⌘C may have already overwritten the clipboard even though
-                    // there was nothing to convert — put the user's data back.
-                    if pb.changeCount != savedChange {
-                        pb.clearContents()
-                        if let saved { pb.setString(saved, forType: .string) }
-                    }
+                      self.eventTap.inputGeneration == generation, self.frontApp() == app else { return }
+                if let field {
+                    guard let focused = self.axFocusedElement(), CFEqual(field, focused),
+                          self.selectionOf(field) == range else { return }
+                }
+                let copied = pb.changeCount
+                guard let selected = pb.string(forType: .string), !selected.isEmpty else {
+                    saved.restore(pb, ifUnchanged: copied)
                     return
                 }
                 let converted = transform(selected)
                 guard converted != selected else {
-                    pb.clearContents()
-                    if let saved { pb.setString(saved, forType: .string) }
+                    saved.restore(pb, ifUnchanged: copied)
                     return
                 }
-
+                guard pb.changeCount == copied else { return }
                 pb.clearContents()
                 pb.setString(converted, forType: .string)
+                let written = pb.changeCount
                 self.layoutSwitcher.sendCommand(keyCode: 0x09)  // ⌘V
                 self.hud.show(hudLabel)
                 if sound { self.playSwitchSound() }
 
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                    pb.clearContents()
-                    if let saved { pb.setString(saved, forType: .string) }
+                    saved.restore(pb, ifUnchanged: written)
                 }
             }
         }
     }
 
-    /// Replaces straight double quotes with paired «ёлочки» by context: opening «
-    /// after whitespace/start/an opening bracket/a dash, otherwise closing ».
-    private func quotify(_ text: String) -> String {
-        let chars = Array(text)
-        let opensAfter: Set<Character> = ["(", "[", "{", "\u{2014}", "\u{2013}", "-"]
-        var out = [Character]()
-        out.reserveCapacity(chars.count)
-        for (i, ch) in chars.enumerated() {
-            guard ch == "\"" else { out.append(ch); continue }
-            let prev: Character? = i > 0 ? chars[i - 1] : nil
-            let opening = prev.map { $0.isWhitespace || opensAfter.contains($0) } ?? true
-            out.append(opening ? "\u{00AB}" : "\u{00BB}")
-        }
-        return String(out)
+}
+
+// MARK: - Plain paste (⌘⇧V)
+
+/// One AX write attempt of the plain-paste ladder, with the pre-write value
+/// snapshot the deferred verification compares against.
+private struct PasteWriteAttempt {
+    let attempt: PlainPastePlan.Attempt
+    let snapshot: String?
+    static func failed(_ attempt: PlainPastePlan.Attempt) -> PasteWriteAttempt {
+        PasteWriteAttempt(attempt: attempt, snapshot: nil)
     }
 }
 
-// MARK: - Diagnostic log
+/// Outcome of the AX half of the plain-paste ladder.
+private enum PasteAXResult { case done, verifying, fallback }
 
-/// Opt-in local log of switching decisions, written off the main thread to
-/// ~/Library/Logs/linotype/linotype.log. Used to diagnose real-world issues over
-/// time. Never logs secure fields or excluded apps (those paths bail earlier).
-enum DiagnosticLog {
+extension LinotypeApp {
 
-    private static let queue = DispatchQueue(label: "com.linotype.diaglog", qos: .utility)
-    private static let maxBytes: UInt64 = 12 * 1024 * 1024
-
-    // Kept open across writes (open/seek/close per line is wasteful). Only ever
-    // touched on `queue`, so no extra locking; closed and reopened on rotation.
-    private static var handle: FileHandle?
-
-    static let fileURL: URL = {
-        let base = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first!
-        let dir = base.appendingPathComponent("Logs/linotype", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("linotype.log")
-    }()
-
-    private static let formatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "MM-dd HH:mm:ss"
-        return f
-    }()
-
-    static func log(_ message: @autoclosure () -> String) {
-        guard SettingsStore.shared.diagnosticLogging else { return }
-        let now = Date()
-        let msg = message()
-        queue.async {
-            rotateIfNeeded()
-            let line = formatter.string(from: now) + " " + msg + "\n"
-            guard let data = line.data(using: .utf8) else { return }
-            if handle == nil { handle = openHandle() }
-            handle?.write(data)
+    /// ⌘⇧V: the tap already absorbed the hotkey. Ladder in strict order —
+    /// AX selection write, AX whole-value write, then synthetic ⌘V over a
+    /// temporarily plain clipboard — moving down only when the route above
+    /// refused. Log lines carry only lengths and the path taken, never the
+    /// clipboard contents.
+    private func pastePlainFromClipboard() {
+        let pb = NSPasteboard.general
+        guard let plain = PlainPaste.payload(from: pb.string(forType: .string)) else {
+            // Absorbed anyway; nothing pasteable is a quiet no-op.
+            DiagnosticLog.log("PASTE empty")
+            return
+        }
+        switch plainPasteViaAX(plain: plain) {
+        case .done, .verifying: return
+        case .fallback: pasteViaClipboard(plain: plain)
         }
     }
 
-    /// Opens (creating if needed) the log for appending. The log stores every
-    /// typed word, so it is kept readable by the owner only.
-    private static func openHandle() -> FileHandle? {
-        let fm = FileManager.default
-        if !fm.fileExists(atPath: fileURL.path) {
-            fm.createFile(atPath: fileURL.path, contents: nil,
-                          attributes: [.posixPermissions: 0o600])
-        } else {
-            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+    /// AX paths 1–2. Returns .verifying while the deferred noop check is
+    /// pending — it schedules the clipboard fallback itself when needed.
+    private func plainPasteViaAX(plain: String) -> PasteAXResult {
+        guard let field = axFocusedElement() else { return .fallback }
+        AXUIElementSetMessagingTimeout(field, 0.08)
+
+        let selection = selectionOf(field)
+        let generation = eventTap.inputGeneration
+        let clipboard = NSPasteboard.general.changeCount
+        var write = pasteSelectedText(plain, in: field)
+        var route = PlainPastePlan.route(afterSelectedText: write.attempt)
+        if case .axValue = route {
+            write = pasteValue(plain, in: field)
+            route = PlainPastePlan.route(afterValueWrite: write.attempt)
         }
-        guard let h = try? FileHandle(forWritingTo: fileURL) else { return nil }
-        h.seekToEndOfFile()
-        return h
+        guard let focused = axFocusedElement(), CFEqual(field, focused),
+              clipboard == NSPasteboard.general.changeCount else { return .done }
+        guard route == .verify else { return .fallback }
+        guard let selection, let snapshot = write.snapshot,
+              let expected = PlainPaste.spliced(snapshot as NSString, selection: selection, with: plain),
+              expected != snapshot else { return .done }
+        let context = PasteContext(generation: generation, clipboard: clipboard, selection: selection)
+        return verifyAXWrite(field: field, snapshot: snapshot, plain: plain, context: context)
     }
 
-    /// Blocks until all queued lines hit the file. Only needed at termination,
-    /// where pending async writes would otherwise be lost to process exit.
-    static func flush() {
-        queue.sync {}
+    /// Path 1: replace the selection (caret included) via kAXSelectedTextAttribute.
+    /// Reading the selected range first doubles as the editability proof — a
+    /// field that cannot even report it gets no blind write.
+    private func pasteSelectedText(_ text: String, in field: AXUIElement) -> PasteWriteAttempt {
+        let role = axString(field, kAXRoleAttribute) ?? "?"
+        guard Self.axTextRoles.contains(role),
+              axString(field, kAXSubroleAttribute) != "AXSecureTextField" else {
+            return .failed(.ineligible)
+        }
+        guard selectionOf(field) != nil else { return .failed(.readRejected) }
+        let snapshot = axString(field, kAXValueAttribute)
+        guard AXUIElementSetAttributeValue(field, kAXSelectedTextAttribute as CFString,
+                                           text as CFString) == .success else {
+            return .failed(.writeRejected)
+        }
+        DiagnosticLog.log("PASTE ax n=\(text.utf16.count)")
+        return PasteWriteAttempt(attempt: .accepted, snapshot: snapshot)
     }
 
-    /// Rotates to one .old backup once the log passes the size cap.
-    private static func rotateIfNeeded() {
-        guard let size = (try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.size]) as? UInt64,
-              size > maxBytes else { return }
-        try? handle?.close()
-        handle = nil
-        let backup = fileURL.deletingPathExtension().appendingPathExtension("old.log")
-        try? FileManager.default.removeItem(at: backup)
-        try? FileManager.default.moveItem(at: fileURL, to: backup)
-        // Mark the fresh file directly through the new handle — going through
-        // log() would re-enter the queue.
-        handle = openHandle()
-        if let data = (formatter.string(from: Date()) + " LOG rotated\n").data(using: .utf8) {
-            handle?.write(data)
+    /// Path 2: the field refused a selection write (documented behavior of
+    /// WebKit/Electron inputs) — splice the plain text into the whole kAXValue
+    /// at the selection and write the value back.
+    private func pasteValue(_ text: String, in field: AXUIElement) -> PasteWriteAttempt {
+        guard let selection = selectionOf(field),
+              let value = axString(field, kAXValueAttribute),
+              let spliced = PlainPaste.spliced(value as NSString, selection: selection, with: text) else {
+            return .failed(.readRejected)
+        }
+        guard AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString,
+                                           spliced as CFString) == .success else {
+            return .failed(.writeRejected)
+        }
+        DiagnosticLog.log("PASTE ax-value n=\(text.utf16.count)")
+        return PasteWriteAttempt(attempt: .accepted, snapshot: value)
+    }
+
+    /// Deferred noop check: some inputs accept an AX write and silently drop
+    /// the change. If the value is unchanged after 250 ms the field refused it
+    /// and the clipboard fallback takes over; unreadable value means the write
+    /// cannot be disproven and counts as done.
+    private func verifyAXWrite(field: AXUIElement, snapshot: String, plain: String,
+                               context: PasteContext) -> PasteAXResult {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self else { return }
+            let outcome: PlainPastePlan.Verify
+            if let current = self.axString(field, kAXValueAttribute) {
+                outcome = current == snapshot ? .unchanged : .changed
+            } else {
+                outcome = .unavailable
+            }
+            switch PlainPastePlan.route(afterVerify: outcome) {
+            case .clipboard:
+                guard let focused = self.axFocusedElement(),
+                      context.canRetry(sameField: CFEqual(focused, field),
+                                       generation: self.eventTap.inputGeneration,
+                                       clipboard: NSPasteboard.general.changeCount,
+                                       selection: self.selectionOf(field)) else { return }
+                DiagnosticLog.log("PASTE ax noop → fallback")
+                self.pasteViaClipboard(plain: plain)
+            case .done:
+                DiagnosticLog.log(outcome == .changed ? "PASTE verify ok" : "PASTE verify unavailable")
+            default:
+                break
+            }
+        }
+        return .verifying
+    }
+
+    /// Path 3: swap the clipboard to plain text, paste synthetically (the
+    /// injected ⌘V carries the marker, so our own tap ignores it), then put the
+    /// user's clipboard back — unless they copied something new in the meantime.
+    private func pasteViaClipboard(plain: String) {
+        let pb = NSPasteboard.general
+        let saved = ClipboardSnapshot(pb)
+        pb.clearContents()
+        pb.setString(plain, forType: .string)
+        let writtenChange = pb.changeCount
+        layoutSwitcher.sendCommand(keyCode: 0x09)  // ⌘V
+        DiagnosticLog.log("PASTE fallback n=\(plain.utf16.count)")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            saved.restore(pb, ifUnchanged: writtenChange)
         }
     }
 }

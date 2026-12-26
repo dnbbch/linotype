@@ -14,11 +14,10 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private var sidebarItems: [SidebarItem] = []
     private var contentScroll: NSScrollView!
     private var selectedIndex = -1
+    private weak var verboseSwitch: NSSwitch?
 
     // Exception table editors, cached so they can be saved on close / section switch.
-    private weak var wordsEditor: WordListEditor?
     private weak var appsEditor: AppListEditor?
-    private weak var learnedEditor: LearnedEditor?
     private var cachedSections: [Int: NSView] = [:]
 
     // MARK: - Init
@@ -29,7 +28,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered, defer: false
         )
-        window.title = "Настройки linotype"
+        window.title = "Linotype " + (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "")
         window.isReleasedWhenClosed = false
         self.init(window: window)
         window.delegate = self
@@ -126,7 +125,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     private func select(_ index: Int) {
         guard index != selectedIndex else { return }
-        saveExceptions()  // persist if leaving the exceptions section
+        saveExceptions()
+        if appsEditor != nil || selectedIndex == 4 { cachedSections[selectedIndex] = nil }
         selectedIndex = index
         for (i, item) in sidebarItems.enumerated() { item.isSelected = (i == index) }
 
@@ -149,8 +149,29 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     // MARK: - Sections
 
+    @objc private func changeVerboseLogging(_ sender: NSSwitch) {
+        SettingsStore.shared.verboseLogging = sender.state == .on
+        refreshVerboseSwitch()
+    }
+
+    private func refreshVerboseSwitch() {
+        let settings = SettingsStore.shared
+        verboseSwitch?.isEnabled = settings.diagnosticLogging
+        verboseSwitch?.state = settings.verboseLogging ? .on : .off
+        if settings.verboseLogging {
+            DispatchQueue.main.asyncAfter(deadline: .now() + settings.verboseRemaining) { [weak self] in
+                self?.refreshVerboseSwitch()
+            }
+        }
+    }
+
     private func generalSection() -> NSView {
         let s = SettingsStore.shared
+        let verbose = NSSwitch()
+        verboseSwitch = verbose
+        verbose.target = self
+        verbose.action = #selector(changeVerboseLogging(_:))
+        refreshVerboseSwitch()
         return verticalStack([
             group("Основное", [
                 toggleRow("Автопереключение раскладки", s.autoSwitchEnabled) { s.autoSwitchEnabled = $0; self.notifyChanged() },
@@ -161,16 +182,15 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
                 toggleRow("Мягкий звук при переключении", s.switchSound) { s.switchSound = $0 },
             ]),
             group("Диагностика", [
-                toggleRow("Вести журнал (для отладки)", s.diagnosticLogging) { s.diagnosticLogging = $0 },
+                toggleRow("Вести журнал (для отладки)", s.diagnosticLogging) { [weak self] enabled in
+                    s.diagnosticLogging = enabled
+                    self?.refreshVerboseSwitch()
+                },
+                controlRow("Записывать текст на 10 минут", verbose),
                 controlRow("Файл журнала", revealLogButton()),
-            ], hint: "Журнал записывает набираемые слова и решения переключения — это помогает находить проблемы. Пароли (защищённые поля) и исключённые приложения не записываются. Файл хранится только на этом Mac; журнал можно выключить и удалить в любой момент."),
+            ], hint: "Журнал хранится локально. Без подробного режима в нём только типы событий и время; в подробном режиме записываются набранные слова и нажатия клавиш. Пароли (поля защищённого ввода) и исключённые приложения не записываются."),
         ])
     }
-
-    /// Confidence presets: label → threshold. Plain words beat a raw 0.70–0.99
-    /// slider whose scale meant nothing to users.
-    private static let thresholdPresets: [(title: String, value: Double)] =
-        [("Осторожный", 0.95), ("Обычный", 0.85), ("Агрессивный", 0.75)]
 
     private func switchingSection() -> NSView {
         let s = SettingsStore.shared
@@ -180,72 +200,76 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         popup.action = #selector(triggerChanged(_:))
         popup.target = self
 
-        let presets = NSSegmentedControl(
-            labels: Self.thresholdPresets.map { $0.title },
-            trackingMode: .selectOne, target: self, action: #selector(thresholdPresetChanged(_:)))
-        presets.selectedSegment = nearestPresetIndex(to: s.confidenceThreshold)
-        thresholdValueLabel.stringValue = String(format: "%.2f", s.confidenceThreshold)
-
+        let reset = NSButton(title: "Сбросить историю обучения…", target: self, action: #selector(resetLearning))
         return verticalStack([
-            group("Переключение", [
-                controlRow("Ручное переключение слова", popup),
-            ], hint: "Двойной Shift — самый надёжный. Одиночный Option иногда конфликтует с системными сочетаниями."),
-            group("Точность", [
-                controlRow("Порог уверенности", stack([thresholdValueLabel, presets], spacing: 10)),
-            ], hint: "«Осторожный» реже ошибается, «Агрессивный» переключает активнее. Показано текущее значение порога."),
-            group("Обучение", [
-                toggleRow("Учиться на моих исправлениях", s.adaptiveLearning) { s.adaptiveLearning = $0 },
-            ], hint: "Отменяешь автозамену или переключаешь слово вручную — linotype запоминает. Выученное видно и редактируется в разделе «Исключения»."),
+            group("Управление", [controlRow("Исправить слово или отменить замену", popup)],
+                  hint: "Повторяющиеся исправления учитываются автоматически. Без повторений их влияние ослабевает."),
+            group("Обучение", [controlRow("Локальная история", reset)],
+                  hint: "Сброс удалит предпочтения для слов, сочетаний и приложений. Исключения приложений сохранятся.")
         ])
     }
 
-    /// Index of the preset whose value is closest to `threshold`.
-    private func nearestPresetIndex(to threshold: Double) -> Int {
-        var best = 0, bestDist = Double.greatestFiniteMagnitude
-        for (i, preset) in Self.thresholdPresets.enumerated() {
-            let dist = abs(preset.value - threshold)
-            if dist < bestDist { bestDist = dist; best = i }
+    @objc private func resetLearning() {
+        let alert = NSAlert()
+        alert.messageText = "Сбросить историю обучения?"
+        alert.informativeText = "Linotype начнёт учиться заново. Это действие нельзя отменить."
+        alert.addButton(withTitle: "Отмена")
+        alert.addButton(withTitle: "Сбросить")
+        if alert.runModal() == .alertSecondButtonReturn {
+            Personalization.shared.reset()
+            notifyChanged()
         }
-        return best
+    }
+
+    @objc private func typographyModeChanged(_ sender: NSSegmentedControl) {
+        SettingsStore.shared.typographyMode = sender.selectedSegment == 1 ? .afterPause : .live
+        notifyChanged()
+        let current = selectedIndex
+        cachedSections[current] = nil
+        selectedIndex = -1
+        select(current)
     }
 
     private func textSection() -> NSView {
         let s = SettingsStore.shared
+        let paused = s.typographyMode == .afterPause
+        let mode = NSSegmentedControl(labels: ["При наборе", "После паузы"], trackingMode: .selectOne,
+                                      target: self, action: #selector(typographyModeChanged(_:)))
+        mode.selectedSegment = paused ? 1 : 0
+        let hint = paused
+            ? "После паузы Linotype проверит текущий абзац на этом Mac. Если есть правки, появится подсказка. Нажмите ⌘⌥T, чтобы применить их без выделения. Повторное нажатие отменит правки, пока видна подсказка."
+            : "Выбранные правила срабатывают сразу при вводе. В режиме «После паузы» текст меняется только по ⌘⌥T. Раскладка переключается автоматически в обоих режимах."
+        var rules = [
+            toggleRow("Кавычки «…» и „…“", s.smartQuotes) { [weak self] in s.smartQuotes = $0; self?.notifyChanged() },
+            toggleRow("Многоточие (…)", s.smartEllipsis) { [weak self] in s.smartEllipsis = $0; self?.notifyChanged() },
+            toggleRow(paused ? "Тире, диапазоны и минус (—, 5–10, −3)" : "Тире и диапазоны (—, 5–10)", s.smartDashes) { [weak self] in s.smartDashes = $0; self?.notifyChanged() },
+            toggleRow("Буква ё в однозначных словах", s.smartYo) { [weak self] in s.smartYo = $0; self?.notifyChanged() }
+        ]
+        if paused {
+            rules.append(toggleRow("Лишние и неразрывные пробелы", s.reviewSpacing) { [weak self] in
+                s.reviewSpacing = $0
+                self?.notifyChanged()
+            })
+        }
         return verticalStack([
-            group("Автозамена", [
-                toggleRow("Умные тире (5-10 → 5–10, « - » → « — »)", s.smartDashes) { s.smartDashes = $0 },
-                toggleRow("Ёфикация (ёлка, актёр…)", s.smartYo) { s.smartYo = $0 },
-            ], hint: "Ёфикация ставит ё только в однозначных словах; неоднозначные (все/всё) не трогаются."),
+            group("Типографика", [controlRow("Когда исправлять", mode)], hint: hint),
+            group(paused ? "Что предложить после паузы" : "Что исправлять при наборе", rules,
+                  hint: paused ? "Если редактор скрывает текст, ⌘⌥T скопирует исправленный фрагмент вместо замены. Подсказка покажет, какое действие доступно. В исключённых приложениях проверка отключена." : "Дополнительные правила для минуса и пробелов доступны после паузы."),
             group("Горячие клавиши", [
-                shortcutRow("Перекодировать выделенное (ru↔en)", "⌘⌥L"),
-                shortcutRow("Кавычки в выделении → «ёлочки»", "⌘⌥'"),
-            ], hint: "Выдели текст и нажми сочетание. Прямые \"кавычки\" заменятся на парные «ёлочки»."),
+                shortcutRow("Сменить раскладку выделенного текста", "⌘⌥L"),
+                shortcutRow("Оформить кавычки в выделении", "⌘⌥'"),
+                toggleRow("⌘⇧V — вставка без форматирования", s.plainPaste) { s.plainPaste = $0 },
+            ])
         ])
     }
 
     private func exceptionsSection() -> NSView {
         let s = SettingsStore.shared
-        // Structured table editors — the old raw-text format silently mangled input.
-        // Each editor owns its own table + data source and persists via saveExceptions().
-        let words = WordListEditor(words: s.wordExceptions.sorted(), onChange: { [weak self] in self?.notifyChanged() })
-        wordsEditor = words
-
-        let learned = LearnedEditor(entries: s.learnedLayout.sorted { $0.key < $1.key },
-                                    onChange: { [weak self] in self?.notifyChanged() })
-        learnedEditor = learned
-
         let apps = AppListEditor(bundleIDs: s.excludedBundleIDs.sorted(), onChange: { [weak self] in self?.notifyChanged() })
         apps.addAppAction = { [weak self] in self?.addApp() }
         appsEditor = apps
 
-        return verticalStack([
-            groupHeader("Слова, которые не исправлять"),
-            words,
-            groupHeader("Всегда переключать — выучено"),
-            learned,
-            groupHeader("Приложения, где linotype выключен"),
-            apps,
-        ])
+        return verticalStack([groupHeader("Приложения без автозамены"), apps])
     }
 
     private func statsSection() -> NSView {
@@ -258,12 +282,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         let reset = NSButton(title: "Сбросить", target: self, action: #selector(resetStats))
         reset.bezelStyle = .rounded
 
-        // Top corrected words, highest count first.
-        let top = s.correctedWordCounts.sorted { $0.value > $1.value }.prefix(5)
-        let topRows: [NSView] = top.isEmpty
-            ? [controlRow("Пока пусто", NSView())]
-            : top.map { statValueRow("«\($0.key)»", "\($0.value)") }
-
         return verticalStack([
             group("Всего исправлений", [
                 controlRow("Автозамен", label("\(total)")),
@@ -272,10 +290,18 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
                 barRow(title: "РУ → EN", count: ruEn, max: maxDir),
                 barRow(title: "EN → РУ", count: enRu, max: maxDir),
             ]),
+            group("Работа движка", [
+                controlRow("Ранние переключения", label("\(s.metric(.early))")),
+                controlRow("Отмены исправлений", label("\(s.metric(.undo))")),
+                controlRow("Пропуски при смене поля или текста", label("\(s.metric(.declined))")),
+                controlRow("Среднее время обработки замены", label(String(format: "%.1f мс",
+                    Double(s.metric(.editMicros)) / Double(max(1, s.metric(.edits))) / 1000))),
+                controlRow("Сверка раскладки (средняя)", label(String(format: "%.0f мкс",
+                    Double(s.metric(.layoutSyncMicros)) / Double(max(1, s.metric(.layoutSyncs))))))
+            ], hint: "Время обработки внутри Linotype. Скорость отображения текста зависит от приложения."),
             group("Экономия", [
                 controlRow("Клавиш не перепечатано", label("≈ \(s.keystrokesSaved)")),
             ], hint: "Оценка: каждое исправленное слово иначе пришлось бы стереть и набрать заново."),
-            group("Топ исправляемых слов", topRows),
             reset,
         ])
     }
@@ -320,12 +346,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         return row
     }
 
-    private lazy var thresholdValueLabel: NSTextField = {
-        let l = NSTextField(labelWithString: "")
-        l.font = .monospacedDigitSystemFont(ofSize: 13, weight: .regular)
-        l.textColor = .secondaryLabelColor
-        return l
-    }()
 
     // MARK: - Building blocks
 
@@ -481,12 +501,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             SettingsStore.ManualTrigger(rawValue: sender.indexOfSelectedItem) ?? .doubleShift
     }
 
-    @objc private func thresholdPresetChanged(_ sender: NSSegmentedControl) {
-        let value = Self.thresholdPresets[sender.selectedSegment].value
-        SettingsStore.shared.confidenceThreshold = value
-        thresholdValueLabel.stringValue = String(format: "%.2f", value)
-    }
-
     @objc private func resetStats() {
         SettingsStore.shared.resetStatistics()
         // Rebuild the stats view so bars/lists reflect the cleared counters.
@@ -508,14 +522,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     private func saveExceptions() {
         var changed = false
-        if let words = wordsEditor {
-            SettingsStore.shared.wordExceptions = Set(words.currentWords); changed = true
-        }
         if let apps = appsEditor {
             SettingsStore.shared.excludedBundleIDs = Set(apps.currentBundleIDs); changed = true
-        }
-        if let learned = learnedEditor {
-            SettingsStore.shared.learnedLayout = learned.currentEntries; changed = true
         }
         if changed { notifyChanged() }
     }
@@ -711,127 +719,6 @@ private class TableEditor: NSView {
 
 /// Single-column editable list of words never auto-corrected. Words are stored
 /// lowercased and trimmed; blank rows are dropped on read.
-private final class WordListEditor: TableEditor, NSTableViewDataSource, NSTableViewDelegate {
-    private var words: [String]
-
-    var currentWords: [String] {
-        words.map { $0.lowercased().trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-    }
-
-    init(words: [String], onChange: @escaping () -> Void) {
-        self.words = words
-        super.init(height: 120, onChange: onChange)
-        let col = NSTableColumn(identifier: .init("word"))
-        col.isEditable = true
-        table.addTableColumn(col)
-        table.dataSource = self
-        table.delegate = self
-    }
-    required init?(coder: NSCoder) { fatalError() }
-
-    func numberOfRows(in tableView: NSTableView) -> Int { words.count }
-
-    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        let field = editableField(words[row])
-        field.tag = row
-        field.target = self
-        field.action = #selector(wordEdited(_:))
-        return field
-    }
-
-    @objc private func wordEdited(_ sender: NSTextField) {
-        guard sender.tag < words.count else { return }
-        words[sender.tag] = sender.stringValue
-        onChange()
-    }
-
-    override func addRow() {
-        words.append("")
-        table.reloadData()
-        table.editColumn(0, row: words.count - 1, with: nil, select: true)
-    }
-
-    override func removeSelectedRows() {
-        for row in table.selectedRowIndexes.sorted(by: >) where row < words.count { words.remove(at: row) }
-        table.reloadData()
-        onChange()
-    }
-}
-
-/// Two-column editor for the learned-layout map: word + a РУ/EN segmented control
-/// per row. Replaces the fragile "слово ru" text format entirely.
-private final class LearnedEditor: TableEditor, NSTableViewDataSource, NSTableViewDelegate {
-    private var entries: [(word: String, lang: String)]
-
-    var currentEntries: [String: String] {
-        var map = [String: String]()
-        for e in entries {
-            let w = e.word.lowercased().trimmingCharacters(in: .whitespaces)
-            if !w.isEmpty { map[w] = e.lang }
-        }
-        return map
-    }
-
-    init(entries: [(key: String, value: String)], onChange: @escaping () -> Void) {
-        self.entries = entries.map { (word: $0.key, lang: $0.value == "en" ? "en" : "ru") }
-        super.init(height: 120, onChange: onChange)
-        let wordCol = NSTableColumn(identifier: .init("word"))
-        wordCol.isEditable = true
-        let langCol = NSTableColumn(identifier: .init("lang"))
-        langCol.width = 90
-        table.addTableColumn(wordCol)
-        table.addTableColumn(langCol)
-        table.dataSource = self
-        table.delegate = self
-    }
-    required init?(coder: NSCoder) { fatalError() }
-
-    func numberOfRows(in tableView: NSTableView) -> Int { entries.count }
-
-    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        if tableColumn?.identifier.rawValue == "lang" {
-            let seg = NSSegmentedControl(labels: ["РУ", "EN"], trackingMode: .selectOne,
-                                         target: self, action: #selector(langChanged(_:)))
-            seg.selectedSegment = entries[row].lang == "en" ? 1 : 0
-            seg.tag = row
-            return seg
-        }
-        let field = editableField(entries[row].word)
-        field.tag = row
-        field.target = self
-        field.action = #selector(wordEdited(_:))
-        return field
-    }
-
-    @objc private func wordEdited(_ sender: NSTextField) {
-        guard sender.tag < entries.count else { return }
-        entries[sender.tag].word = sender.stringValue
-        onChange()
-    }
-
-    @objc private func langChanged(_ sender: NSSegmentedControl) {
-        guard sender.tag < entries.count else { return }
-        entries[sender.tag].lang = sender.selectedSegment == 1 ? "en" : "ru"
-        onChange()
-    }
-
-    override func addRow() {
-        entries.append((word: "", lang: "ru"))
-        table.reloadData()
-        table.editColumn(0, row: entries.count - 1, with: nil, select: true)
-    }
-
-    override func removeSelectedRows() {
-        for row in table.selectedRowIndexes.sorted(by: >) where row < entries.count { entries.remove(at: row) }
-        table.reloadData()
-        onChange()
-    }
-}
-
-/// List of excluded bundle IDs. New entries come from the "Добавить приложение…"
-/// open panel (which resolves the bundle ID); ＋ triggers that panel too. Each row
-/// shows the app's display name (when resolvable) with the bundle ID as subtitle —
-/// but the bundle ID stays the source of truth.
 private final class AppListEditor: TableEditor, NSTableViewDataSource, NSTableViewDelegate {
     private var bundleIDs: [String]
     var addAppAction: (() -> Void)?

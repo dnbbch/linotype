@@ -11,13 +11,21 @@
 		A1000002 /* EventTap.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000002 /* EventTap.swift */; };
 		A1000003 /* TextBuffer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000003 /* TextBuffer.swift */; };
 		A1000004 /* Classifier.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000004 /* Classifier.swift */; };
+		A1000095 /* Personalization.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000095 /* Personalization.swift */; };
+		A1000096 /* Typography.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000096 /* Typography.swift */; };
+		A1000097 /* PlainPaste.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000097 /* PlainPaste.swift */; };
+		A1000099 /* DiagnosticLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000099 /* DiagnosticLog.swift */; };
+		A1000101 /* ParagraphFormatter.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000101 /* ParagraphFormatter.swift */; };
 		A1000005 /* LayoutSwitcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000005 /* LayoutSwitcher.swift */; };
 		A1000020 /* Settings.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000020 /* Settings.swift */; };
 		A1000021 /* SettingsWindowController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000021 /* SettingsWindowController.swift */; };
 		A1000031 /* OnboardingWindowController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000031 /* OnboardingWindowController.swift */; };
 		A1000022 /* SwitchHUD.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000022 /* SwitchHUD.swift */; };
+		A1000098 /* ClipboardSnapshot.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000098 /* ClipboardSnapshot.swift */; };
+		A1000100 /* ParagraphReview.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000100 /* ParagraphReview.swift */; };
 		A1000025 /* Yoficator.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000025 /* Yoficator.swift */; };
 		A1000024 /* yo_dict.json in Resources */ = {isa = PBXBuildFile; fileRef = A2000024 /* yo_dict.json */; };
+		A1000094 /* lexicon.tsv in Resources */ = {isa = PBXBuildFile; fileRef = A2000094 /* lexicon.tsv */; };
 		A1000006 /* LinotypeModel.mlmodel in Sources */ = {isa = PBXBuildFile; fileRef = A2000006 /* LinotypeModel.mlmodel */; };
 		A1000007 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A2000007 /* Assets.xcassets */; };
 		A1000008 /* vocab.json in Resources */ = {isa = PBXBuildFile; fileRef = A2000008 /* vocab.json */; };
@@ -28,13 +36,21 @@
 		A2000002 /* EventTap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EventTap.swift; sourceTree = "<group>"; };
 		A2000003 /* TextBuffer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TextBuffer.swift; sourceTree = "<group>"; };
 		A2000004 /* Classifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Classifier.swift; sourceTree = "<group>"; };
+		A2000095 /* Personalization.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Personalization.swift; sourceTree = "<group>"; };
+		A2000096 /* Typography.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Typography.swift; sourceTree = "<group>"; };
+		A2000097 /* PlainPaste.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlainPaste.swift; sourceTree = "<group>"; };
+		A2000099 /* DiagnosticLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiagnosticLog.swift; sourceTree = "<group>"; };
+		A2000101 /* ParagraphFormatter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ParagraphFormatter.swift; sourceTree = "<group>"; };
 		A2000005 /* LayoutSwitcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LayoutSwitcher.swift; sourceTree = "<group>"; };
 		A2000020 /* Settings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Settings.swift; sourceTree = "<group>"; };
 		A2000021 /* SettingsWindowController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsWindowController.swift; sourceTree = "<group>"; };
 		A2000031 /* OnboardingWindowController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingWindowController.swift; sourceTree = "<group>"; };
 		A2000022 /* SwitchHUD.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SwitchHUD.swift; sourceTree = "<group>"; };
+		A2000098 /* ClipboardSnapshot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipboardSnapshot.swift; sourceTree = "<group>"; };
+		A2000100 /* ParagraphReview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ParagraphReview.swift; sourceTree = "<group>"; };
 		A2000025 /* Yoficator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Yoficator.swift; sourceTree = "<group>"; };
 		A2000024 /* yo_dict.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = yo_dict.json; sourceTree = "<group>"; };
+		A2000094 /* lexicon.tsv */ = {isa = PBXFileReference; lastKnownFileType = text; path = lexicon.tsv; sourceTree = "<group>"; };
 		A2000006 /* LinotypeModel.mlmodel */ = {isa = PBXFileReference; lastKnownFileType = file.mlmodel; path = LinotypeModel.mlmodel; sourceTree = "<group>"; };
 		A2000007 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		A2000008 /* vocab.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = vocab.json; sourceTree = "<group>"; };
@@ -72,6 +88,8 @@
 				A2000021 /* SettingsWindowController.swift */,
 				A2000031 /* OnboardingWindowController.swift */,
 				A2000022 /* SwitchHUD.swift */,
+				A2000098 /* ClipboardSnapshot.swift */,
+				A2000100 /* ParagraphReview.swift */,
 				A2000009 /* Info.plist */,
 				A200000A /* linotype.entitlements */,
 			);
@@ -84,6 +102,11 @@
 				A2000002 /* EventTap.swift */,
 				A2000003 /* TextBuffer.swift */,
 				A2000004 /* Classifier.swift */,
+				A2000095 /* Personalization.swift */,
+				A2000096 /* Typography.swift */,
+				A2000097 /* PlainPaste.swift */,
+				A2000099 /* DiagnosticLog.swift */,
+				A2000101 /* ParagraphFormatter.swift */,
 				A2000005 /* LayoutSwitcher.swift */,
 				A2000020 /* Settings.swift */,
 				A2000025 /* Yoficator.swift */,
@@ -97,6 +120,7 @@
 				A2000006 /* LinotypeModel.mlmodel */,
 				A2000008 /* vocab.json */,
 				A2000024 /* yo_dict.json */,
+				A2000094 /* lexicon.tsv */,
 			);
 			path = Model;
 			sourceTree = "<group>";
@@ -186,6 +210,7 @@
 				A1000007 /* Assets.xcassets in Resources */,
 				A1000008 /* vocab.json in Resources */,
 				A1000024 /* yo_dict.json in Resources */,
+				A1000094 /* lexicon.tsv in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -200,11 +225,18 @@
 				A1000002 /* EventTap.swift in Sources */,
 				A1000003 /* TextBuffer.swift in Sources */,
 				A1000004 /* Classifier.swift in Sources */,
+				A1000095 /* Personalization.swift in Sources */,
+				A1000096 /* Typography.swift in Sources */,
+				A1000097 /* PlainPaste.swift in Sources */,
+				A1000099 /* DiagnosticLog.swift in Sources */,
+				A1000101 /* ParagraphFormatter.swift in Sources */,
 				A1000005 /* LayoutSwitcher.swift in Sources */,
 				A1000020 /* Settings.swift in Sources */,
 				A1000021 /* SettingsWindowController.swift in Sources */,
 				A1000031 /* OnboardingWindowController.swift in Sources */,
 				A1000022 /* SwitchHUD.swift in Sources */,
+				A1000098 /* ClipboardSnapshot.swift in Sources */,
+				A1000100 /* ParagraphReview.swift in Sources */,
 				A1000025 /* Yoficator.swift in Sources */,
 				A1000006 /* LinotypeModel.mlmodel in Sources */,
 			);
@@ -338,7 +370,7 @@
 				CODE_SIGN_ENTITLEMENTS = linotype/App/linotype.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				DEAD_CODE_STRIPPING = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_PREVIEWS = YES;
@@ -349,7 +381,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
-				MARKETING_VERSION = 1.0;
+				MARKETING_VERSION = 2.0.0;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.linotype.app";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;
@@ -366,7 +398,7 @@
 				CODE_SIGN_ENTITLEMENTS = linotype/App/linotype.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				DEAD_CODE_STRIPPING = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_PREVIEWS = YES;
@@ -377,7 +409,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
-				MARKETING_VERSION = 1.0;
+				MARKETING_VERSION = 2.0.0;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.linotype.app";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;

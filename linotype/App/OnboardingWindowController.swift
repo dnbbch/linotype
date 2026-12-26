@@ -97,6 +97,7 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
         }
         return "⌘⌥L — исправить выделенное / последнее набранное\n"
              + "⌘⌥' — «ёлочки»\n"
+             + "⌘⇧V — вставить без форматирования\n"
              + "\(trigger) — переключить последнее слово"
     }
 
