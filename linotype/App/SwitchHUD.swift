@@ -11,6 +11,13 @@ final class SwitchHUD {
     private var label: NSTextField?
     private var hideWorkItem: DispatchWorkItem?
     private var visible = false
+    var suppressed = false
+
+    func dismiss() {
+        hideWorkItem?.cancel()
+        panel?.orderOut(nil)
+        visible = false
+    }
 
     func show(_ text: String) {
         guard SettingsStore.shared.showHUD else { return }
@@ -19,6 +26,7 @@ final class SwitchHUD {
     }
 
     private func present(_ text: String) {
+        guard !suppressed else { return }
         let panel = self.panel ?? makePanel()
         self.panel = panel
         label?.stringValue = text

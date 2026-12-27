@@ -23,6 +23,18 @@
 	</array>
 	<key>LSMinimumSystemVersion</key>
 	<string>13.0</string>
+	<key>SUFeedURL</key>
+	<string>https://github.com/dnbbch/linotype/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>HnxmmssBEsaKTT6J7B9aGHhNrspDSZN4rziI2Yv6hKk=</string>
+	<key>SUVerifyUpdateBeforeExtraction</key>
+	<true/>
+	<key>SURequireSignedFeed</key>
+	<true/>
+	<key>SURequireFeedBundleIdentifier</key>
+	<true/>
+	<key>SUEnableAutomaticChecks</key>
+	<false/>
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSAccessibilityUsageDescription</key>

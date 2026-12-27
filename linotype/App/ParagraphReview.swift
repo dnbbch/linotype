@@ -1,4 +1,5 @@
 import Cocoa
+import SwiftUI
 import Carbon
 
 struct ParagraphTarget {
@@ -43,6 +44,7 @@ final class ParagraphReview {
             self?.buffer() == text && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
         }, write: { _, _ in false })
     }
+    var suppressed = false { didSet { if suppressed { cancel() } } }
     private let hint = ReviewHint()
     weak var statusItem: NSStatusItem?
     lazy var display: (String?) -> Void = { [weak self] title in
@@ -65,7 +67,7 @@ final class ParagraphReview {
 
     private var enabled: Bool {
         let settings = SettingsStore.shared
-        return settings.typographyMode == .afterPause && settings.autoSwitchEnabled &&
+        return !suppressed && settings.typographyMode == .afterPause && settings.autoSwitchEnabled &&
             !InputPrivacy.secure &&
             !settings.excludedBundleIDs.contains(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "")
     }
@@ -101,6 +103,7 @@ final class ParagraphReview {
     }
 
     private func offer(_ next: Action) {
+        guard !suppressed else { return }
         action = next
         let title = next.target.copyOnly ? "Скопировать исправленный фрагмент" :
             (next.undo ? "Отменить правки" : "Исправить типографику")
@@ -150,6 +153,39 @@ final class ParagraphReview {
     }
 }
 
+// A hint must never take keyboard focus away from the editor.
+private struct HintBubble: View {
+    let tip: CGFloat?
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    var body: some View {
+        let shape = Outline(tip: tip)
+        if reduceTransparency {
+            shape.fill(Color(nsColor: .windowBackgroundColor))
+        } else if #available(macOS 26, *) {
+            Color.clear.glassEffect(.regular, in: shape)
+        } else {
+            shape.fill(.regularMaterial)
+        }
+    }
+
+    private struct Outline: Shape {
+        let tip: CGFloat?
+        func path(in rect: CGRect) -> Path {
+            let body = rect.divided(atDistance: tip == nil ? 0 : 7, from: .minYEdge).remainder
+            var path = Path(roundedRect: body, cornerRadius: 13)
+            if let tip {
+                let x = min(max(tip, 24), rect.width - 24)
+                path.move(to: CGPoint(x: x - 10, y: 7))
+                path.addCurve(to: CGPoint(x: x + 10, y: 7),
+                              control1: CGPoint(x: x, y: -2), control2: CGPoint(x: x, y: -2))
+                path.closeSubpath()
+            }
+            return path
+        }
+    }
+}
+
 private final class ReviewHint {
     private var panel: NSPanel?
 
@@ -161,18 +197,26 @@ private final class ReviewHint {
             return
         }
         panel?.orderOut(nil)
-        let label = NSTextField(labelWithString: title)
-        label.font = .systemFont(ofSize: 13, weight: .medium)
-        let keys = NSTextField(labelWithString: "⌘⌥T")
-        keys.font = .systemFont(ofSize: 13, weight: .semibold)
-        keys.textColor = .secondaryLabelColor
-        let row = NSStackView(views: [label, keys])
-        row.spacing = 14
-        let background = NSView()
-        background.addSubview(row)
-        row.frame = NSRect(origin: NSPoint(x: 14, y: 9), size: row.fittingSize)
-        let size = NSSize(width: row.frame.width + 28, height: row.frame.height + 18)
+        let anchor = item?.button.flatMap { button -> CGFloat? in
+            guard let window = button.window, window.isVisible,
+                  !button.isHiddenOrHasHiddenAncestor, !button.visibleRect.isEmpty else { return nil }
+            let x = window.convertToScreen(button.convert(button.bounds, to: nil)).midX
+            guard let screen = window.screen, x >= screen.frame.minX, x <= screen.frame.maxX else { return nil }
+            return x
+        }
+        let row = HStack(spacing: 14) {
+            Text(title).fontWeight(.medium)
+            Text("⌘⌥T").fontWeight(.semibold).foregroundStyle(.secondary)
+        }.padding(.horizontal, 14).padding(.vertical, 9)
+        let host = NSHostingView(rootView: row)
+        var size = host.fittingSize
+        if anchor != nil { size.height += 7 }
         let rect = menuHintFrame(size: size, item: item)
+        let surface = HintBubble(tip: anchor.map { $0 - rect.minX })
+        let bubble = NSHostingView(rootView: row.padding(.top, anchor == nil ? 0 : 7)
+            .background { surface })
+        bubble.sizingOptions = []
+        bubble.frame = NSRect(origin: .zero, size: size)
         let window = NSPanel(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel],
                              backing: .buffered, defer: false)
         window.level = .popUpMenu
@@ -181,8 +225,7 @@ private final class ReviewHint {
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = true
-        background.frame.size = size
-        window.contentView = hudSurface(background)
+        window.contentView = bubble
         window.animationBehavior = .none
         window.alphaValue = 0
         window.orderFrontRegardless()

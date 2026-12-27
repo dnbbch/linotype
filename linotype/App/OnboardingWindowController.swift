@@ -1,6 +1,5 @@
 import Cocoa
 import SwiftUI
-import Combine
 
 final class AccessStatus: ObservableObject {
     enum Phase { case missing, startFailed, ready }
@@ -17,66 +16,7 @@ final class AccessStatus: ObservableObject {
     }
 }
 
-final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
-    private var observation: AnyCancellable?
-    private var requested = false
-    private var request: (() -> Void)?
-
-    func requestAccess() { request?() }
-
-    convenience init(access: AccessStatus, retry: @escaping () -> Void,
-                     openSettings: @escaping () -> Void = OnboardingWindowController.openAccessibility) {
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 520),
-                              styleMask: [.titled, .closable, .miniaturizable],
-                              backing: .buffered, defer: false)
-        self.init(window: window)
-        window.title = "Добро пожаловать в Linotype"
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
-        window.isReleasedWhenClosed = false
-        window.delegate = self
-        request = { [weak self] in
-            retry()
-            guard access.phase == .missing else { return }
-            self?.requested = true
-            self?.present(.missing)
-            openSettings()
-        }
-        observation = access.$phase.removeDuplicates().sink { [weak self] phase in
-            self?.present(phase)
-        }
-        window.center()
-    }
-
-    private static func openAccessibility() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-            NSWorkspace.shared.open(url)
-        }
-    }
-
-    private func present(_ phase: AccessStatus.Phase) {
-        guard let window else { return }
-        let screen = WelcomeScreen(phase: phase, requested: requested, request: { [weak self] in self?.requestAccess() }) { [weak window] in
-            window?.close()
-        }
-        // Measure the entire new screen before attaching it, even while System Settings is active.
-        let host = NSHostingView(rootView: screen)
-        host.sizingOptions = [.intrinsicContentSize]
-        let size = host.fittingSize
-        var frame = window.frameRect(forContentRect: NSRect(origin: .zero, size: size))
-        frame.origin = NSPoint(x: window.frame.minX, y: window.frame.maxY - frame.height)
-        window.contentView = host
-        window.setFrame(frame, display: true, animate: window.isVisible && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
-    }
-
-    func windowWillClose(_ notification: Notification) {
-        observation = nil
-        window?.contentView = nil
-        returnToMenuBar(closing: window)
-    }
-}
-
-private struct WelcomeScreen: View {
+struct WelcomeScreen: View {
     let phase: AccessStatus.Phase
     let requested: Bool
     let request: () -> Void
@@ -138,8 +78,15 @@ private struct WelcomeScreen: View {
                     if phase == .startFailed {
                         explanation("keyboard", "Доступ есть, но ввод пока недоступен", "Повторите проверку. Если это не поможет, завершите Linotype и откройте его снова из «Программ».")
                     } else {
-                        explanation("keyboard", requested ? "Ждём разрешения macOS" : "Разрешите универсальный доступ", "Включите Linotype в системных настройках. Если его нет в списке, нажмите «+» и выберите Linotype в «Программах».")
-                        explanation("arrow.clockwise", "Уже включено?", "После обновления macOS может помнить прежнюю версию. Уберите Linotype из списка кнопкой «−», добавьте снова через «+» и включите доступ.")
+                        explanation("keyboard", requested ? "Ждём разрешения macOS" : "Разрешите универсальный доступ", "Включите Linotype в списке. Если переключатель уже включён, удалите старую запись кнопкой «−» и перетащите приложение из Finder в список.")
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Запущенная копия").fontWeight(.semibold)
+                            Text(Bundle.main.bundleURL.path).font(.callout).foregroundStyle(.secondary)
+                                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                            Button("Показать в Finder") {
+                                NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+                            }.buttonStyle(.link)
+                        }
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -151,7 +98,8 @@ private struct WelcomeScreen: View {
                 if !trusted { Button("Позже", action: close).linotypeButton() }
             }
         }
-        .padding(40)
+        .padding(.horizontal, 32)
+        .padding(.bottom, 28)
         .frame(width: 460, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
     }

@@ -1,3 +1,4 @@
+import Combine
 import Cocoa
 import SwiftUI
 import Charts
@@ -36,8 +37,6 @@ enum SettingsPage: String, CaseIterable {
         case .stats: return "chart.bar"
         }
     }
-    var id: NSToolbarItem.Identifier { .init(symbol) }
-
 }
 
 final class Preferences: ObservableObject {
@@ -56,108 +55,6 @@ final class Preferences: ObservableObject {
         if enabled { ids.insert(id) } else { ids.remove(id) }
         binding(\.excludedBundleIDs, notify: true).wrappedValue = ids
     }
-}
-
-final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate {
-    let preferences = Preferences()
-    private(set) var page: SettingsPage = .general
-    private let scroll = NSScrollView()
-    private var host: NSHostingView<SettingsContent>?
-    private static let width: CGFloat = 610
-    private var pendingResize: DispatchWorkItem?
-
-    convenience init() {
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: Self.width, height: 440),
-                              styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
-        self.init(window: window)
-        window.delegate = self
-        window.isReleasedWhenClosed = false
-        let toolbar = NSToolbar(identifier: "LinotypeSettings")
-        toolbar.delegate = self
-        toolbar.displayMode = .iconAndLabel
-        window.toolbarStyle = .preference
-        window.toolbar = toolbar
-        scroll.drawsBackground = false
-        scroll.hasVerticalScroller = true
-        scroll.autohidesScrollers = true
-        scroll.scrollerStyle = .overlay
-        window.contentView = scroll
-        select(.general)
-        window.center()
-    }
-
-    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        SettingsPage.allCases.map(\.id)
-    }
-    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        toolbarDefaultItemIdentifiers(toolbar)
-    }
-    func toolbarSelectableItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        toolbarDefaultItemIdentifiers(toolbar)
-    }
-    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
-                 willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
-        guard let section = SettingsPage.allCases.first(where: { $0.id == id }) else { return nil }
-        let item = NSToolbarItem(itemIdentifier: id)
-        item.label = section.rawValue
-        item.image = NSImage(systemSymbolName: section.symbol, accessibilityDescription: section.rawValue)
-        item.target = self
-        item.action = #selector(selectSection(_:))
-        return item
-    }
-    @objc private func selectSection(_ sender: NSToolbarItem) {
-        if let page = SettingsPage.allCases.first(where: { $0.id == sender.itemIdentifier }) { select(page) }
-    }
-    private func select(_ section: SettingsPage) {
-        guard let window, host == nil || section != page else { return }
-        page = section
-        window.toolbar?.selectedItemIdentifier = section.id
-        window.title = section.rawValue
-        pendingResize?.cancel()
-        let content = SettingsContent(model: preferences, page: section, width: Self.width) { [weak self] in
-            guard let self, self.page == section else { return }
-            self.pendingResize?.cancel()
-            let resize = DispatchWorkItem { [weak self] in self?.fitContent() }
-            self.pendingResize = resize
-            DispatchQueue.main.async(execute: resize)
-        }
-        // Measure the document at its final width before the first orderFront.
-        // Never feed the animated window's intermediate dimensions back into SwiftUI.
-        let document = NSHostingView(rootView: content)
-        document.sizingOptions = [.intrinsicContentSize]
-        document.setFrameSize(document.fittingSize)
-        host = document
-        let fade = window.isVisible && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        if fade { document.alphaValue = 0.65 }
-        scroll.documentView = document
-        if fade {
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.15
-                document.animator().alphaValue = 1
-            }
-        }
-        fitContent()
-        document.scroll(.zero)
-    }
-
-    private func fitContent() {
-        guard let window, let host else { return }
-        let height = ceil(host.fittingSize.height)
-        guard height > 0 else { return }
-        host.setFrameSize(NSSize(width: Self.width, height: height))
-        let previous = window.frame
-        let size = window.frameRect(forContentRect: NSRect(x: 0, y: 0, width: Self.width, height: height)).size
-        let screen = window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame
-        var rect = NSRect(origin: NSPoint(x: previous.minX, y: previous.maxY - size.height), size: size)
-        if let screen {
-            rect.size.height = min(size.height, screen.height)
-            rect.origin.y = max(screen.minY, min(rect.minY, screen.maxY - rect.height))
-        }
-        guard previous.size != rect.size else { return }
-        window.setFrame(rect, display: true, animate: window.isVisible && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
-    }
-    func windowDidBecomeKey(_ notification: Notification) { preferences.objectWillChange.send() }
-    func windowWillClose(_ notification: Notification) { returnToMenuBar(closing: window) }
 }
 
 private struct ContentHeight: PreferenceKey {
@@ -193,8 +90,6 @@ private struct SettingsContent: View {
 
     @ObservedObject var model: Preferences
     let page: SettingsPage
-    let width: CGFloat
-    let resize: () -> Void
     private var s: SettingsStore { model.store }
     @State private var loginError = ""
     @State private var showReset = false
@@ -212,13 +107,8 @@ private struct SettingsContent: View {
         }
         .toggleStyle(.switch)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(margin)
-        .frame(width: width)
-        .fixedSize(horizontal: false, vertical: true)
-        .background(GeometryReader { proxy in
-            Color.clear.preference(key: ContentHeight.self, value: proxy.size.height)
-        })
-        .onPreferenceChange(ContentHeight.self) { _ in resize() }
+        .padding(.horizontal, margin)
+        .padding(.bottom, margin)
         .id(page)
     }
 
@@ -241,7 +131,7 @@ private struct SettingsContent: View {
 
     private func settingRow<Control: View>(_ title: String, @ViewBuilder control: () -> Control) -> some View {
         HStack(alignment: .center, spacing: 12) {
-            Text(title)
+            Text(title).fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
             control()
         }
@@ -391,7 +281,7 @@ private struct SettingsContent: View {
                     }
                     .listStyle(.plain)
                     .scrollContentBackground(.hidden)
-                    .frame(height: CGFloat(min(8, apps.count)) * rowHeight)
+                    .frame(height: CGFloat(min(6, apps.count)) * rowHeight)
                     .background(.quaternary.opacity(0.5), in: shape)
                     .clipShape(shape)
                     .accessibilityLabel("Приложения без автозамены")
@@ -433,7 +323,7 @@ private struct SettingsContent: View {
         return Group {
             block("Сэкономлено времени") {
                 HStack(alignment: .center) {
-                    Text(savedTime).font(.system(size: 30, weight: .semibold, design: .rounded))
+                    Text(s.savedTimeLabel).font(.system(size: 24, weight: .semibold, design: .rounded))
                         .monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
                     Spacer()
                     VStack(alignment: .trailing, spacing: 5) {
@@ -443,7 +333,7 @@ private struct SettingsContent: View {
                 }
                 .contentTransition(.numericText())
                 .animation(feedback, value: s.keystrokesSaved)
-                .animation(feedback, value: savedTime)
+                .animation(feedback, value: s.savedTimeLabel)
                 .help("Оценка по числу исправленных символов. Учитываются ручные и автоматические исправления и типографика.")
             }
             HStack(spacing: 6) {
@@ -516,19 +406,376 @@ private struct SettingsContent: View {
         }
     }
 
-    private var savedTime: String {
-        let seconds = s.estimatedSecondsSaved
-        if seconds == 0 { return s.keystrokesSaved == 0 ? "0 с" : "< 1 с" }
-        if seconds < 60 { return "≈ \(seconds) с" }
-        if seconds < 3600 { return "≈ \(seconds / 60) мин \(seconds % 60) с" }
-        return "≈ \(seconds / 3600) ч \(seconds / 60 % 60) мин"
-    }
-
     private func direction(_ title: String, _ count: Int, _ color: Color) -> some View {
         HStack(spacing: 6) {
             Circle().fill(color).frame(width: 9, height: 9)
             Text(title)
             Text(String(count)).monospacedDigit().bold()
         }
+    }
+}
+
+private extension SettingsStore {
+    var savedTimeLabel: String {
+        let seconds = estimatedSecondsSaved
+        if seconds == 0 { return keystrokesSaved == 0 ? "0 с" : "< 1 с" }
+        if seconds < 60 { return "≈ \(seconds) с" }
+        if seconds < 3600 { return "≈ \(seconds / 60) мин \(seconds % 60) с" }
+        return "≈ \(seconds / 3600) ч \(seconds / 60 % 60) мин"
+    }
+}
+
+enum PanelRoute: Equatable {
+    case home, settings(SettingsPage), welcome, about
+
+    var title: String {
+        switch self {
+        case .home: return "Linotype"
+        case .settings(let page): return page.rawValue
+        case .welcome: return "Знакомство"
+        case .about: return "О Linotype"
+        }
+    }
+}
+
+final class MenuPanel: NSObject, NSPopoverDelegate, NSWindowDelegate {
+    private let popover = NSPopover()
+    private let controller = NSViewController()
+    private let scroll = NSScrollView()
+    var contentView: NSScrollView { scroll }
+    private var fallback: NSPanel?
+    private weak var anchor: NSStatusBarButton?
+    private var localMonitor: Any?
+    private var outsideMonitor: Any?
+    private var maxHeight: CGFloat = 680
+    private let access: AccessStatus
+    private let retry: () -> Void
+    private let pause: () -> Void
+    private let checkUpdates: () -> Void
+    private let openSettings: () -> Void
+    private var requested = false
+    private var permissionChange: AnyCancellable?
+    private var showing = false
+    let preferences = Preferences()
+    var visibilityChanged: (Bool) -> Void = { _ in }
+    private(set) var route: PanelRoute = .home
+    var isVisible: Bool { showing }
+    var isAnchored: Bool { popover.isShown }
+    var paused = false {
+        didSet { if showing && paused != oldValue { render() } }
+    }
+
+    init(access: AccessStatus, retry: @escaping () -> Void, pause: @escaping () -> Void,
+         checkUpdates: @escaping () -> Void,
+         openSettings: @escaping () -> Void = {
+             if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                 NSWorkspace.shared.open(url)
+             }
+         }) {
+        self.access = access
+        self.retry = retry
+        self.pause = pause
+        self.checkUpdates = checkUpdates
+        self.openSettings = openSettings
+        super.init()
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.scrollerStyle = .overlay
+        controller.view = scroll
+        popover.delegate = self
+        // Explicit dismissal lets sheets and the Accessibility settings stay open.
+        popover.behavior = .applicationDefined
+        permissionChange = access.$phase.removeDuplicates().sink { [weak self] phase in
+            guard let self, self.showing else { return }
+            if self.route == .welcome || self.route == .home { self.render(phase: phase) }
+        }
+    }
+
+    func show(_ destination: PanelRoute, under button: NSStatusBarButton?) {
+        guard !showing else { navigate(destination); return }
+        let screen = button?.window?.screen ?? NSScreen.main
+        maxHeight = min(680, (screen?.visibleFrame.height ?? 720) - 36)
+        anchor = button
+        requested = false
+        route = destination
+        render()
+        showing = true
+        visibilityChanged(true)
+        NSApp.activate(ignoringOtherApps: true)
+        if let button, let window = button.window, window.isVisible,
+           !button.isHiddenOrHasHiddenAncestor, !button.visibleRect.isEmpty,
+           screen?.frame.contains(window.convertToScreen(button.convert(button.bounds, to: nil)).centerPoint) == true {
+            popover.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            popover.contentViewController = controller
+            popover.contentSize = scroll.frame.size
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        }
+        if !popover.isShown {
+            popover.contentViewController = nil
+            let panel = NSPanel(contentRect: scroll.frame, styleMask: [.titled, .closable, .fullSizeContentView],
+                                backing: .buffered, defer: false)
+            panel.titlebarAppearsTransparent = true
+            panel.titleVisibility = .hidden
+            panel.standardWindowButton(.closeButton)?.isHidden = true
+            panel.isReleasedWhenClosed = false
+            panel.level = .floating
+            panel.delegate = self
+            panel.contentViewController = controller
+            if let frame = screen?.visibleFrame {
+                panel.setFrameTopLeftPoint(NSPoint(x: frame.midX - panel.frame.width/2, y: frame.maxY - 8))
+            }
+            fallback = panel
+            panel.makeKeyAndOrderFront(nil)
+        }
+        button?.highlight(true)
+        scroll.window?.makeKey()
+        installMonitors()
+    }
+
+    private func installMonitors() {
+        let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        outsideMonitor = NSEvent.addGlobalMonitorForEvents(matching: clicks) { [weak self] _ in
+            guard let self, self.scroll.window?.attachedSheet == nil else { return }
+            if self.route == .welcome && self.requested && self.access.phase != .ready &&
+                NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.systempreferences" { return }
+            self.close()
+        }
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: clicks.union(.keyDown)) { [weak self] event in
+            guard let self, self.scroll.window?.attachedSheet == nil else { return event }
+            if event.type != .keyDown {
+                if event.window !== self.anchor?.window && event.window !== self.scroll.window &&
+                    event.window?.parent !== self.scroll.window && event.window?.level == .normal { self.close() }
+            } else if event.window === self.scroll.window && self.handleKey(event) {
+                return nil
+            }
+            return event
+        }
+    }
+
+    func handleKey(_ event: NSEvent) -> Bool {
+        if event.keyCode == 53 {
+            back()
+            return true
+        }
+        guard event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command else { return false }
+        switch event.charactersIgnoringModifiers {
+        case ",": navigate(.settings(.general))
+        case "q": NSApp.terminate(nil)
+        default: return false
+        }
+        return true
+    }
+
+    func navigate(_ destination: PanelRoute) {
+        guard destination != route else { return }
+        requested = false
+        route = destination
+        render()
+    }
+
+    func back() {
+        if route == .home { close() } else { navigate(.home) }
+    }
+
+    func requestAccess() {
+        retry()
+        guard access.phase == .missing else { return }
+        requested = true
+        render()
+        openSettings()
+    }
+
+    private func render(phase: AccessStatus.Phase? = nil) {
+        let content = PanelContent(route: route, model: preferences, phase: phase ?? access.phase,
+                                   requested: requested, paused: paused, pause: pause, checkUpdates: checkUpdates,
+                                   navigate: { [weak self] in self?.navigate($0) },
+                                   request: { [weak self] in self?.requestAccess() },
+                                   close: { [weak self] in self?.close() },
+                                   resize: { [weak self] in
+            DispatchQueue.main.async { [weak self] in self?.fit() }
+        })
+        let host = NSHostingView(rootView: content)
+        host.sizingOptions = [.intrinsicContentSize]
+        host.setFrameSize(host.fittingSize)
+        let fade = showing && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if fade { host.alphaValue = 0.65 }
+        scroll.documentView = host
+        fit()
+        host.scroll(.zero)
+        if fade {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.16
+                host.animator().alphaValue = 1
+            }
+        }
+    }
+
+    private func fit() {
+        guard let host = scroll.documentView else { return }
+        let height = ceil(host.fittingSize.height)
+        guard height > 0 else { return }
+        host.setFrameSize(NSSize(width: 460, height: height))
+        let size = NSSize(width: 460, height: min(maxHeight, height))
+        guard size != scroll.frame.size else { return }
+        if popover.isShown {
+            popover.contentSize = size
+        } else if let window = fallback {
+            var frame = window.frame
+            frame.origin.y += frame.height - size.height
+            frame.size = size
+            window.setFrame(frame, display: true, animate: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        } else {
+            scroll.setFrameSize(size)
+        }
+    }
+
+    func close() {
+        if popover.isShown { popover.close() }
+        else { fallback?.close() }
+    }
+
+    func popoverDidClose(_ notification: Notification) { finish() }
+    func windowWillClose(_ notification: Notification) { finish() }
+
+    private func finish() {
+        guard showing else { return }
+        showing = false
+        if let localMonitor { NSEvent.removeMonitor(localMonitor) }
+        if let outsideMonitor { NSEvent.removeMonitor(outsideMonitor) }
+        localMonitor = nil
+        outsideMonitor = nil
+        fallback?.contentViewController = nil
+        fallback = nil
+        anchor?.highlight(false)
+        scroll.documentView = nil
+        visibilityChanged(false)
+    }
+}
+
+private extension NSRect {
+    var centerPoint: NSPoint { NSPoint(x: midX, y: midY) }
+}
+
+private struct PanelContent: View {
+    let route: PanelRoute
+    @ObservedObject var model: Preferences
+    let phase: AccessStatus.Phase
+    let requested: Bool
+    let paused: Bool
+    let pause: () -> Void
+    let checkUpdates: () -> Void
+    let navigate: (PanelRoute) -> Void
+    let request: () -> Void
+    let close: () -> Void
+    let resize: () -> Void
+
+    var body: some View {
+        VStack(spacing: 16) {
+            if route != .home {
+                ZStack {
+                    Text(route.title).font(.headline)
+                    HStack {
+                        Button { navigate(.home) } label: { Image(systemName: "chevron.left") }
+                            .linotypeButton().accessibilityLabel("Назад")
+                        Spacer()
+                        Button(action: close) { Image(systemName: "xmark") }
+                            .linotypeButton().accessibilityLabel("Закрыть")
+                    }
+                }.padding(.horizontal, 20).padding(.top, 16)
+            }
+            switch route {
+            case .home: home
+            case .welcome:
+                WelcomeScreen(phase: phase, requested: requested, request: request, close: close)
+            case .about:
+                VStack(spacing: 10) {
+                    Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 88, height: 88)
+                    Text("Linotype").font(.title.bold())
+                    let info = Bundle.main.infoDictionary
+                    let version = info?["CFBundleShortVersionString"] as? String ?? "—"
+                    Text("Версия \(version)").foregroundStyle(.secondary)
+                    Button("Проверить обновления…", action: checkUpdates).linotypeButton()
+                }.padding(.bottom, 28)
+            case .settings(let page):
+                Picker("Раздел настроек", selection: Binding(get: { page }, set: { navigate(.settings($0)) })) {
+                    ForEach(SettingsPage.allCases, id: \.self) { tab in
+                        Image(systemName: tab.symbol).accessibilityLabel(tab.rawValue).help(tab.rawValue).tag(tab)
+                    }
+                }
+                .pickerStyle(.segmented).labelsHidden().controlSize(.large).padding(.horizontal, 20)
+                SettingsContent(model: model, page: page)
+            }
+        }
+        .frame(width: 460)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(GeometryReader { proxy in
+            Color.clear.preference(key: ContentHeight.self, value: proxy.size.height)
+        })
+        .onPreferenceChange(ContentHeight.self) { _ in resize() }
+    }
+
+    private var home: some View {
+        VStack(spacing: 16) {
+            HStack(spacing: 12) {
+                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 48, height: 48)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Linotype").font(.title2.bold())
+                    Text(phase == .startFailed ? "Ввод недоступен" : phase != .ready ? "Нужен доступ" : paused ? "На паузе" :
+                            model.store.autoSwitchEnabled ? "Работает" : "Выключено").foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button(action: close) { Image(systemName: "xmark") }
+                    .linotypeButton().help("Закрыть").accessibilityLabel("Закрыть")
+            }
+            VStack(spacing: 12) {
+                HStack {
+                    Text("Автопереключение раскладки")
+                    Spacer()
+                    Toggle("Автопереключение раскладки", isOn: model.binding(\.autoSwitchEnabled, notify: true))
+                        .toggleStyle(.switch).labelsHidden()
+                }
+                Divider()
+                Button(action: pause) {
+                    Label(paused ? "Возобновить" : "Пауза на 15 минут", systemImage: paused ? "play.circle" : "pause.circle")
+                        .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                }.buttonStyle(.plain).disabled(!model.store.autoSwitchEnabled && !paused)
+            }.padding(14).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
+            Button { navigate(.settings(.stats)) } label: {
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Сэкономлено времени").foregroundStyle(.secondary)
+                        Text(model.store.savedTimeLabel).font(.system(size: 24, weight: .semibold, design: .rounded))
+                    }
+                    Spacer()
+                    Image(systemName: "chart.bar").font(.title2).foregroundStyle(Color.accentColor)
+                    Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                }.padding(14).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
+            }.buttonStyle(.plain)
+            VStack(spacing: 0) {
+                link("Настройки", "gearshape", .settings(.general))
+                Divider()
+                link(phase == .ready ? "Добро пожаловать" : "Настроить доступ", "hand.wave", .welcome)
+                Divider()
+                link("О Linotype", "info.circle", .about)
+            }
+            Divider()
+            HStack {
+                Button("Завершить Linotype") { NSApp.terminate(nil) }.buttonStyle(.plain)
+                Spacer()
+                Text("⌘Q").foregroundStyle(.secondary)
+            }
+        }.padding(20)
+    }
+
+    private func link(_ title: String, _ symbol: String, _ destination: PanelRoute) -> some View {
+        Button { navigate(destination) } label: {
+            HStack(spacing: 10) {
+                Image(systemName: symbol).frame(width: 20).foregroundStyle(.secondary)
+                Text(title)
+                Spacer()
+                Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.secondary)
+            }.frame(height: 36).contentShape(Rectangle())
+        }.buttonStyle(.plain)
     }
 }

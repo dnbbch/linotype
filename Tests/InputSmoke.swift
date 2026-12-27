@@ -8,6 +8,8 @@ let suite = "Linotype.InputTests." + UUID().uuidString
 let isolatedDefaults = UserDefaults(suiteName: suite)!
 
 final class SwitchHUD {
+    var suppressed = false
+    func dismiss() {}
     weak var statusItem: NSStatusItem?
     func show(_ text: String) {}
 }
@@ -445,40 +447,69 @@ final class LayoutSwitcher {
         precondition(checkAccess(false, true, true) == .missing && starts == 2)
         precondition(access.shouldPresent(firstLaunch: false, enabled: true))
         precondition(!access.shouldPresent(firstLaunch: false, enabled: false))
-        let onboarding = OnboardingWindowController(access: access, retry: {}, openSettings: {})
-        let initialSize = onboarding.window!.frame.size
-        onboarding.window!.contentView!.layoutSubtreeIfNeeded()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
-        precondition(onboarding.window!.frame.size == initialSize, "Expected \(initialSize), got \(onboarding.window!.frame.size)")
-        onboarding.requestAccess()
+        NSApp.setActivationPolicy(.accessory)
+        NSApp.finishLaunching()
+        let controller = MenuPanel(access: access, retry: {}, pause: {}, checkUpdates: {}, openSettings: {})
+        let content = controller.contentView
+        let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        status.button?.image = NSImage(systemSymbolName: "keyboard", accessibilityDescription: nil)
+        wait(0.1)
+        controller.show(.welcome, under: status.button)
+        wait(0.35)
+        let initialSize = content.frame.size
+        let originalWindow = content.window
+        if let button = status.button, let window = button.window, window.isVisible,
+           !button.isHiddenOrHasHiddenAncestor, !button.visibleRect.isEmpty, let screen = window.screen,
+           screen.frame.contains(window.frame.origin) {
+            precondition(controller.isAnchored, "Visible status item should use the native popover")
+            let panelFrame = originalWindow!.frame
+            print("Status item", window.frame, "popover", panelFrame)
+            precondition(panelFrame.midY < window.frame.minY)
+            precondition(panelFrame.minX <= window.frame.midX && panelFrame.maxX >= window.frame.midX)
+        }
+        precondition(controller.isVisible && originalWindow != nil && initialSize.width == 460)
+        controller.requestAccess()
         access.phase = .ready
-        wait(0.25)
-        let welcomeContent = onboarding.window!.contentView!
-        precondition(welcomeContent.frame.height == welcomeContent.fittingSize.height)
-        let reopened = OnboardingWindowController(access: access, retry: {})
-        precondition(onboarding.window!.frame.height > reopened.window!.frame.height,
-                     "The permission confirmation must have its own space")
+        wait(0.35)
+        let grantedHeight = content.documentView!.frame.height
         precondition(access.shouldPresent(firstLaunch: true, enabled: true))
         precondition(!access.shouldPresent(firstLaunch: false, enabled: true))
-        precondition(onboarding.window!.frame.width == initialSize.width)
+        func panelKey(_ code: UInt16, _ characters: String, _ flags: NSEvent.ModifierFlags = []) -> Bool {
+            let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+                                        timestamp: 0, windowNumber: originalWindow!.windowNumber,
+                                        context: nil, characters: characters, charactersIgnoringModifiers: characters,
+                                        isARepeat: false, keyCode: code)!
+            return controller.handleKey(event)
+        }
+        precondition(panelKey(53, "\u{1B}") && controller.route == .home)
+        precondition(!panelKey(43, ","))
+        precondition(panelKey(43, ",", .command) && controller.route == .settings(.general))
+        controller.navigate(.welcome)
+        wait(0.35)
+        precondition(grantedHeight > content.documentView!.frame.height)
         access.phase = .missing
-        wait(0.25)
-        precondition(onboarding.window!.frame.size == initialSize, "Expected \(initialSize), got \(onboarding.window!.frame.size)")
+        wait(0.35)
+        precondition(content.frame.size == initialSize)
         print("First launch, lost permission, retry and welcome transitions passed")
-        let controller = SettingsWindowController()
-        let content = controller.window!.contentView!
+        access.phase = .ready
         func descendants(_ view: NSView) -> [NSView] {
             [view] + view.subviews.flatMap(descendants)
         }
-        let toolbar = controller.window!.toolbar!
-        precondition(toolbar.items.count == 5)
-        for item in toolbar.items {
-            precondition(NSApp.sendAction(item.action!, to: item.target, from: item))
+        for destination in [PanelRoute.home, .about] + SettingsPage.allCases.map(PanelRoute.settings) {
+            controller.navigate(destination)
+            wait(0.25)
             content.layoutSubtreeIfNeeded()
-            precondition(toolbar.selectedItemIdentifier == item.itemIdentifier)
+            precondition(content.window === originalWindow && controller.route == destination)
+            precondition(content.documentView!.frame.width == 460 && content.frame.height <= 680)
+            print("Panel", destination.title, content.frame.size, content.documentView!.fittingSize)
         }
-        let textItem = toolbar.items.first { $0.label == "Текст" }!
-        precondition(NSApp.sendAction(textItem.action!, to: textItem.target, from: textItem))
+        guard let tabs = descendants(content).compactMap({ $0 as? NSSegmentedControl }).first(where: { $0.segmentCount == 5 }) else {
+            preconditionFailure("Missing settings tabs")
+        }
+        tabs.selectedSegment = 2
+        precondition(tabs.sendAction(tabs.action, to: tabs.target))
+        wait(0.25)
+        precondition(controller.route == .settings(.text))
         func waitForControls(_ ready: () -> Bool) {
             let deadline = Date().addingTimeInterval(2)
             while !ready() && Date() < deadline {
@@ -487,10 +518,10 @@ final class LayoutSwitcher {
             }
             precondition(ready(), "Settings controls did not finish updating")
         }
-        waitForControls { descendants(content).contains { $0 is NSSegmentedControl } }
+        waitForControls { descendants(content).contains { ($0 as? NSSegmentedControl)?.segmentCount == 2 } }
         for mode in [1, 0] {
             content.layoutSubtreeIfNeeded()
-            let toggle = descendants(content).compactMap { $0 as? NSSegmentedControl }.first!
+            let toggle = descendants(content).compactMap { $0 as? NSSegmentedControl }.first { $0.segmentCount == 2 }!
             precondition(toggle.selectedSegment == 1 - mode)
             toggle.selectedSegment = mode
             precondition(toggle.sendAction(toggle.action, to: toggle.target))
@@ -504,7 +535,17 @@ final class LayoutSwitcher {
         precondition(settings.excludedBundleIDs.contains("org.example.TestEditor"))
         prefs.exclude("org.example.TestEditor", enabled: false)
         precondition(settings.excludedBundleIDs == excluded)
-        print("Settings mode selector and exclusions passed")
+        controller.close()
+        waitForControls { !controller.isVisible }
+        precondition(!controller.isVisible)
+        NSStatusBar.system.removeStatusItem(status)
+        controller.show(.home, under: nil)
+        wait(0.25)
+        precondition(content.window is NSPanel && controller.isVisible)
+        controller.back()
+        wait(0.25)
+        precondition(!controller.isVisible)
+        print("Panel navigation, fallback, settings mode selector and exclusions passed")
         if CommandLine.arguments.contains("--fields") {
             settings.typographyMode = .afterPause
             FieldTests.run(tap)

@@ -2,6 +2,10 @@ import Cocoa
 import ServiceManagement
 
 #if !INPUT_TESTS
+import Sparkle
+#endif
+#if !INPUT_TESTS
+
 @main
 #endif
 final class LinotypeApp: NSObject, NSApplicationDelegate {
@@ -10,7 +14,13 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
     private(set) var eventTap: EventTap!
     private var classifier: Classifier?
     private(set) var layoutSwitcher: LayoutSwitcher!
-    private var settingsWindowController: SettingsWindowController?
+    private let quickMenu = NSMenu()
+    #if !INPUT_TESTS
+    private lazy var updates = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
+    #endif
+    private lazy var panel = MenuPanel(access: access, retry: { [weak self] in self?.refreshAccess() },
+                                      pause: { [weak self] in self?.togglePause() },
+                                      checkUpdates: { [weak self] in self?.checkForUpdates() })
     private let hud = SwitchHUD()
     private let yoficator = Yoficator()
     private let switchSound = NSSound(named: NSSound.Name("Pop"))
@@ -62,7 +72,6 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
     private var pauseTimer: Timer?
     private static let pauseDuration: TimeInterval = 15 * 60
 
-    private var onboardingWindowController: OnboardingWindowController?
 
     // Resolved once: the NSSpellChecker language tag for each side, used to veto
     // corrections that turn short garbage into more garbage.
@@ -98,29 +107,45 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
         setupLoginItem()
         let firstLaunch = !SettingsStore.shared.didOnboard
         refreshAccess()
-        if access.shouldPresent(firstLaunch: firstLaunch, enabled: isEnabled) { showWelcome() }
+        if access.shouldPresent(firstLaunch: firstLaunch, enabled: isEnabled) {
+            // Let AppKit attach the status button before resolving the popover anchor.
+            DispatchQueue.main.async { [weak self] in self?.showWelcome() }
+        }
 
         NotificationCenter.default.addObserver(
             self, selector: #selector(settingsChanged),
             name: .linotypeSettingsChanged, object: nil)
     }
 
-    @objc private func showWelcome() {
-        let controller: OnboardingWindowController
-        if let existing = onboardingWindowController, existing.window?.isVisible == true || existing.window?.isMiniaturized == true {
-            controller = existing
-            controller.window?.deminiaturize(nil)
-        } else {
-            controller = OnboardingWindowController(access: access, retry: { [weak self] in
-                self?.refreshAccess()
-            })
-        }
-        onboardingWindowController = controller
-        NSApp.setActivationPolicy(.regular)
-        NSApp.activate(ignoringOtherApps: true)
-        controller.showWindow(nil)
-        controller.window?.makeKeyAndOrderFront(nil)
+    @objc private func checkForUpdates() {
+        panel.close()
+        #if !INPUT_TESTS
+        updates.checkForUpdates(nil)
+        #endif
+    }
+
+    @objc private func showWelcome() { present(.welcome) }
+    @objc private func openSettings() { present(.settings(.general)) }
+    @objc private func showAbout() { present(.about) }
+
+    private func present(_ route: PanelRoute) {
+        eventTap?.review.cancel()
+        hud.dismiss()
+        panel.show(route, under: statusItem.button)
         updatePermissionTimer()
+    }
+
+    @objc private func statusClicked(_ button: NSStatusBarButton) {
+        let event = NSApp.currentEvent
+        if event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true {
+            panel.close()
+            quickMenu.popUp(positioning: nil, at: NSPoint(x: button.bounds.minX, y: button.bounds.maxY), in: button)
+        } else if panel.isVisible {
+            panel.close()
+        } else {
+            refreshAccess()
+            present(isEnabled && access.phase != .ready ? .welcome : .home)
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -131,10 +156,7 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
         DiagnosticLog.flush()
     }
 
-    /// Re-launching an already-running instance (Spotlight/Finder/`open`) opens
-    /// Settings — the escape hatch when the menu-bar icon is hidden by a crowded
-    /// notch. An accessory app has no Dock icon, so reopen is the only reliable way
-    /// back in.
+    /// Finder and Spotlight can reopen the panel even when the menu bar is full.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
         refreshAccess()
         if isEnabled && access.phase != .ready { showWelcome() }
@@ -156,13 +178,18 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
             icon?.isTemplate = true
             icon?.size = NSSize(width: 18, height: 18)
             button.image = icon
+            button.target = self
+            button.action = #selector(statusClicked(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            button.setAccessibilityLabel("Linotype")
         }
 
-        let menu = NSMenu()
+        let menu = quickMenu
         @discardableResult
         func add(_ title: String, _ symbol: String, _ action: Selector?, key: String = "") -> NSMenuItem {
             let item = menu.addItem(withTitle: title, action: action, keyEquivalent: key)
             item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            item.target = action == #selector(NSApplication.terminate(_:)) ? NSApp : self
             return item
         }
         let toggle = add("Автопереключение", "power", #selector(toggleEnabled))
@@ -177,12 +204,19 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
         add("Запускать при входе", "person.crop.circle", #selector(toggleLaunchAtLogin))
         menu.addItem(.separator())
         add("Добро пожаловать…", "hand.wave", #selector(showWelcome))
+        add("Проверить обновления…", "arrow.triangle.2.circlepath", #selector(checkForUpdates))
         add("О Linotype", "info.circle", #selector(showAbout))
         menu.addItem(.separator())
         add("Завершить Linotype", "power.circle", #selector(NSApplication.terminate(_:)), key: "q")
 
         menu.delegate = self
-        statusItem.menu = menu
+        menu.autoenablesItems = false
+        panel.visibilityChanged = { [weak self] visible in
+            guard let self else { return }
+            self.hud.suppressed = visible
+            self.eventTap?.review.suppressed = visible
+            self.updatePermissionTimer()
+        }
         hud.statusItem = statusItem
         updateStatsItem()
     }
@@ -192,29 +226,12 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
     private static let statsItemTag = 2
     private static let pauseItemTag = 3
     private func updateStatsItem() {
-        statusItem?.menu?.item(withTag: 2)?.title = "Переключений: \(SettingsStore.shared.switchCount)"
-    }
-
-    @objc private func showAbout() {
-        let credits = NSMutableAttributedString(string: "Linotype на GitHub")
-        credits.addAttribute(.link, value: "https://github.com/dnbbch/linotype", range: NSRange(location: 0, length: credits.length))
-        NSApp.activate(ignoringOtherApps: true)
-        NSApp.orderFrontStandardAboutPanel(options: [.applicationName: "Linotype", .credits: credits])
-    }
-
-    @objc private func openSettings() {
-        if settingsWindowController?.window?.isVisible != true {
-            settingsWindowController = SettingsWindowController()
-        }
-        // Briefly become a regular app so the window can take focus.
-        NSApp.setActivationPolicy(.regular)
-        NSApp.activate(ignoringOtherApps: true)
-        settingsWindowController?.showWindow(nil)
-        settingsWindowController?.window?.makeKeyAndOrderFront(nil)
+        quickMenu.item(withTag: Self.statsItemTag)?.title = "Переключений: \(SettingsStore.shared.switchCount)"
     }
 
     private func updateMenuState() {
-        guard let menu = statusItem.menu, let toggleItem = menu.item(withTag: Self.toggleItemTag) else { return }
+        guard let toggleItem = quickMenu.item(withTag: Self.toggleItemTag) else { return }
+        panel.paused = isPaused
         toggleItem.state = isEnabled ? .on : .off
         // Dim the icon while disabled, paused, or waiting for permission.
         let active = isEnabled && !isPaused && (eventTap?.isRunning == true)
@@ -229,7 +246,7 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
     }
 
     private func updatePauseItem() {
-        guard let item = statusItem.menu?.item(withTag: Self.pauseItemTag) else { return }
+        guard let item = quickMenu.item(withTag: Self.pauseItemTag) else { return }
         item.image = NSImage(systemSymbolName: isPaused ? "play.circle" : "pause.circle", accessibilityDescription: nil)
         if isPaused, let until = pausedUntil {
             let minutes = max(1, Int(ceil(until.timeIntervalSinceNow / 60)))
@@ -273,8 +290,7 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
     }
 
     @objc private func toggleLaunchAtLogin() {
-        guard let menu = statusItem.menu,
-              let item = menu.item(withTitle: "Запускать при входе") else { return }
+        guard let item = quickMenu.item(withTitle: "Запускать при входе") else { return }
 
         if #available(macOS 13.0, *) {
             do {
@@ -345,7 +361,7 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
     }
 
     private func updatePermissionTimer() {
-        let visible = onboardingWindowController?.window?.isVisible == true
+        let visible = panel.isVisible
         if access.phase == .ready || ((!isEnabled || isPaused) && !visible) {
             permissionTimer?.invalidate()
             permissionTimer = nil
@@ -376,8 +392,7 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
 
     private func setupLoginItem() {
         if #available(macOS 13.0, *) {
-            guard let menu = statusItem.menu,
-                  let item = menu.item(withTitle: "Запускать при входе") else { return }
+            guard let item = quickMenu.item(withTitle: "Запускать при входе") else { return }
             item.state = SMAppService.mainApp.status == .enabled ? .on : .off
         }
     }
@@ -1370,14 +1385,6 @@ extension LinotypeApp {
             saved.restore(pb, ifUnchanged: writtenChange)
         }
     }
-}
-
-@MainActor
-func returnToMenuBar(closing window: NSWindow?) {
-    let otherWindows = NSApp.windows.contains {
-        $0 !== window && ($0.isVisible || $0.isMiniaturized) && $0.styleMask.contains(.titled) && !($0 is NSPanel)
-    }
-    if !otherWindows { NSApp.setActivationPolicy(.accessory) }
 }
 
 /// Keep HUD panels nonactivating and delegate material rendering to AppKit.

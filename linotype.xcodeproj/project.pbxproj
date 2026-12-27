@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		BB000001 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = BB000002 /* Sparkle */; };
 		A1000001 /* LinotypeApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000001 /* LinotypeApp.swift */; };
 		A1000002 /* EventTap.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000002 /* EventTap.swift */; };
 		A1000003 /* TextBuffer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000003 /* TextBuffer.swift */; };
@@ -66,6 +67,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				BB000001 /* Sparkle in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -168,6 +170,7 @@
 			dependencies = (
 			);
 			name = linotype;
+			packageProductDependencies = (BB000002 /* Sparkle */,);
 			productName = linotype;
 			productReference = A300000A /* linotype.app */;
 			productType = "com.apple.product-type.application";
@@ -196,6 +199,7 @@
 				Base,
 			);
 			mainGroup = A5000000 /* root */;
+			packageReferences = (BB000003 /* Sparkle */,);
 			productRefGroup = A6000001 /* Products */;
 			projectDirPath = "";
 			projectRoot = "";
@@ -247,6 +251,22 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		BB000003 /* Sparkle */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/sparkle-project/Sparkle";
+			requirement = {kind = exactVersion; version = 2.11.1; };
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		BB000002 /* Sparkle */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = BB000003 /* Sparkle */;
+			productName = Sparkle;
+		};
+/* End XCSwiftPackageProductDependency section */
 
 /* Begin XCBuildConfiguration section */
 		A8000003 /* Debug */ = {
@@ -374,7 +394,7 @@
 				CODE_SIGN_ENTITLEMENTS = linotype/App/linotype.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 6;
 				DEAD_CODE_STRIPPING = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_PREVIEWS = YES;
@@ -385,7 +405,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
-				MARKETING_VERSION = 2.1.0;
+				MARKETING_VERSION = 2.2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.linotype.app";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;
@@ -402,7 +422,7 @@
 				CODE_SIGN_ENTITLEMENTS = linotype/App/linotype.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 6;
 				DEAD_CODE_STRIPPING = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_PREVIEWS = YES;
@@ -413,7 +433,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
-				MARKETING_VERSION = 2.1.0;
+				MARKETING_VERSION = 2.2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.linotype.app";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;
