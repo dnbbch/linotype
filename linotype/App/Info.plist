@@ -9,7 +9,7 @@
 	<key>CFBundleIdentifier</key>
 	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
 	<key>CFBundleName</key>
-	<string>linotype</string>
+	<string>Linotype</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -26,6 +26,6 @@
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSAccessibilityUsageDescription</key>
-	<string>linotype перехватывает нажатия клавиш для автоматического переключения раскладки клавиатуры ru/en.</string>
+	<string>Linotype перехватывает нажатия клавиш для автоматического переключения раскладки клавиатуры ru/en.</string>
 </dict>
 </plist>
