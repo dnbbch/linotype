@@ -28,11 +28,16 @@ final class SettingsStore {
         static let manualTrigger = "manualTrigger"
         static let switchSound = "switchSound"
         static let smartYo = "smartYo"
+        #if DEBUG
         static let diagnosticLogging = "diagnosticLogging"
+        #endif
         static let plainPaste = "plainPaste"
         static let didOnboard = "didOnboard"
         static let switchesRuToEn = "switchesRuToEn"
         static let switchesEnToRu = "switchesEnToRu"
+        static let typography = "stats.typography"
+        static let pace = "stats.typingPace"
+        static let daily = "stats.dailyCorrections"
         static let keystrokesSaved = "keystrokesSaved"
     }
 
@@ -129,6 +134,7 @@ final class SettingsStore {
         set { d.set(Array(newValue).sorted(), forKey: Keys.excludedApps) }
     }
 
+    #if DEBUG
     /// Write a local diagnostic log of switching decisions (default off).
     var diagnosticLogging: Bool {
         get { d.bool(forKey: Keys.diagnosticLogging) }
@@ -146,6 +152,10 @@ final class SettingsStore {
         get { verboseRemaining > 0 }
         set { verboseUntil = newValue && diagnosticLogging ? now().addingTimeInterval(Self.verboseDuration) : .distantPast }
     }
+
+    #else
+    var diagnosticLogging: Bool { false }
+    #endif
 
     // MARK: - Onboarding
 
@@ -173,15 +183,128 @@ final class SettingsStore {
     /// would otherwise have been deleted and retyped, so its length is the saving.
     var keystrokesSaved: Int { get { d.integer(forKey: Keys.keystrokesSaved) } set { d.set(newValue, forKey: Keys.keystrokesSaved) } }
 
-    /// Records one automatic correction: direction, keystrokes saved, and the word.
-    /// Auto-corrections only — manual switches and silent ёфикация stay out so the
-    /// numbers reflect what the model did unprompted.
-    func recordCorrection(from: Language, to: Language, corrected: String) {
-        if from == .ru && to == .en { switchesRuToEn += 1 }
-        else if from == .en && to == .ru { switchesEnToRu += 1 }
+    // Active typing pace, not elapsed session time. Only a weighted average and
+    // its sample weight survive a restart, never event timestamps or text.
+    private struct Pace {
+        var mean: Double = 0
+        var weight: Int = 0
+        var unsaved = 0
+    }
 
-        keystrokesSaved += corrected.count
+    private lazy var pace: Pace = {
+        guard let values = d.dictionary(forKey: Keys.pace),
+              let mean = values["mean"] as? Double, (0.035...1.5).contains(mean),
+              let weight = values["weight"] as? Int, (1...400).contains(weight) else { return Pace() }
+        return Pace(mean: mean, weight: weight)
+    }()
 
+    func sampleTypingInterval(_ interval: TimeInterval) {
+        guard (0.035...1.5).contains(interval) else { return }
+        pace.weight = min(400, pace.weight + 1)
+        pace.mean += (interval - pace.mean) / Double(pace.weight)
+        pace.unsaved += 1
+        if pace.unsaved >= 40 { saveTypingPace() }
+    }
+
+    func saveTypingPace() {
+        guard pace.unsaved > 0 else { return }
+        d.set(["mean": pace.mean, "weight": pace.weight] as [String: Any], forKey: Keys.pace)
+        pace.unsaved = 0
+    }
+
+    var charactersPerMinute: Int? {
+        pace.weight >= 40 ? Int((60 / pace.mean).rounded()) : nil
+    }
+
+    var estimatedSecondsSaved: Int {
+        let seconds = Double(keystrokesSaved) * (pace.weight >= 40 ? pace.mean : 0.25)
+        return Int(seconds.rounded())
+    }
+
+    struct Day {
+        let date: Date
+        let count: Int?
+    }
+
+    private func week(ending date: Date) -> [(date: Date, key: String)] {
+        let calendar = Calendar(identifier: .gregorian)
+        let today = calendar.startOfDay(for: date)
+        return (-6...0).compactMap { offset in
+            guard let day = calendar.date(byAdding: .day, value: offset, to: today) else { return nil }
+            let parts = calendar.dateComponents([.year, .month, .day], from: day)
+            guard let y = parts.year, let m = parts.month, let d = parts.day else { return nil }
+            return (day, "\(y)-\(m)-\(d)")
+        }
+    }
+
+    var lastSevenDays: [Day] {
+        let counts = d.dictionary(forKey: Keys.daily) as? [String: Int] ?? [:]
+        var started = false
+        return week(ending: now()).map { day in
+            if counts[day.key] != nil { started = true }
+            return Day(date: day.date, count: started ? counts[day.key] ?? 0 : nil)
+        }
+    }
+
+    private func recordDay() -> String {
+        let days = week(ending: now())
+        guard let today = days.last else { return "" }
+        let counts = d.dictionary(forKey: Keys.daily) as? [String: Int] ?? [:]
+        var recent: [String: Int] = [:]
+        var started = false
+        for day in days {
+            if counts[day.key] != nil { started = true }
+            if started { recent[day.key] = counts[day.key] ?? 0 }
+        }
+        recent[today.key, default: 0] += 1
+        d.set(recent, forKey: Keys.daily)
+        return today.key
+    }
+
+    var typographyCount: Int { d.integer(forKey: Keys.typography) }
+    private var resetGeneration = 0
+
+    struct Credit {
+        fileprivate let generation: Int
+        fileprivate let day: String
+        fileprivate let counter: String
+        fileprivate let amount: Int
+    }
+
+    // Only store counters. An undo receipt lives as long as the corresponding edit.
+    @discardableResult
+    func recordSavings(_ amount: Int, target: Language? = nil) -> Credit? {
+        guard amount > 0 else { return nil }
+        let counter: String
+        switch target {
+        case .ru: counter = Keys.switchesEnToRu
+        case .en: counter = Keys.switchesRuToEn
+        case nil: counter = Keys.typography
+        }
+        d.set(d.integer(forKey: counter) + 1, forKey: counter)
+        keystrokesSaved += amount
+        return Credit(generation: resetGeneration, day: recordDay(), counter: counter, amount: amount)
+    }
+
+    func reverse(_ credit: Credit?) {
+        guard let credit, credit.generation == resetGeneration else { return }
+        keystrokesSaved = max(0, keystrokesSaved - credit.amount)
+        d.set(max(0, d.integer(forKey: credit.counter) - 1), forKey: credit.counter)
+        if var counts = d.dictionary(forKey: Keys.daily) as? [String: Int], let n = counts[credit.day] {
+            counts[credit.day] = max(0, n - 1)
+            d.set(counts, forKey: Keys.daily)
+        }
+    }
+
+    // Formatting preserves word order. Count net changed characters, not the
+    // length of the selected paragraph. Linear even for a very long selection.
+    static func formattingCost(_ before: String, _ after: String) -> Int {
+        var balance: [Character: Int] = [:]
+        for c in before { balance[c, default: 0] += 1 }
+        for c in after { balance[c, default: 0] -= 1 }
+        let removed = balance.values.reduce(0) { $0 + max($1, 0) }
+        let inserted = balance.values.reduce(0) { $0 + max(-$1, 0) }
+        return max(removed, inserted)
     }
 
     enum Metric: String, CaseIterable {
@@ -190,15 +313,25 @@ final class SettingsStore {
         case layoutSyncs, layoutSyncMicros
     }
 
-    func metric(_ key: Metric) -> Int { d.integer(forKey: "stats." + key.rawValue) }
+    #if DEBUG
+    private func metric(_ key: Metric) -> Int { d.integer(forKey: "stats." + key.rawValue) }
 
     func count(_ key: Metric, by amount: Int = 1) {
         d.set(metric(key) + amount, forKey: "stats." + key.rawValue)
     }
 
+    #else
+    func count(_ key: Metric, by amount: Int = 1) {}
+    #endif
+
     /// Clears every statistic, including the plain switch counter.
     func resetStatistics() {
         for key in Metric.allCases { d.removeObject(forKey: "stats." + key.rawValue) }
+        resetGeneration &+= 1
+        pace = Pace()
+        d.removeObject(forKey: Keys.pace)
+        d.removeObject(forKey: Keys.typography)
+        d.removeObject(forKey: Keys.daily)
         switchCount = 0
         switchesRuToEn = 0
         switchesEnToRu = 0

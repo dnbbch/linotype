@@ -20,6 +20,7 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
         set { SettingsStore.shared.autoSwitchEnabled = newValue; updateMenuState() }
     }
 
+    private let access = AccessStatus()
     private var permissionTimer: Timer?
     private var accessibilityProcess: pid_t?
 
@@ -27,11 +28,13 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
     // every tick; reset once the tap starts so a later loss is logged again.
     private var loggedTapStartFailure = false
 
+    private var wordCredit: SettingsStore.Credit?
+
     // Last auto-correction, so a manual trigger right after can undo it.
     // generation pins the undo to the exact keystroke it followed: if anything
     // was typed or clicked since, the tap falls through to a genuine manual switch.
     private var lastCorrection: (original: String, corrected: String, separator: Character?,
-                                 fromLayout: Language, at: Date, generation: Int)?
+                                 fromLayout: Language, at: Date, generation: Int)? { didSet { wordCredit = nil } }
 
     // Serializes manual switches so rapid taps don't overlap into garbage.
     private var lastManualSwitchAt = Date.distantPast
@@ -92,21 +95,14 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
         DiagnosticLog.log("START build=\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?")")
         setupMenuBar()
         setupComponents()
-        ensureAccessibilityAndStart()
         setupLoginItem()
-        maybeShowOnboarding()
+        let firstLaunch = !SettingsStore.shared.didOnboard
+        refreshAccess()
+        if access.shouldPresent(firstLaunch: firstLaunch, enabled: isEnabled) { showWelcome() }
 
         NotificationCenter.default.addObserver(
             self, selector: #selector(settingsChanged),
             name: .linotypeSettingsChanged, object: nil)
-    }
-
-    /// First launch without Accessibility yet: explain the permission once. The
-    /// flag ensures it never nags again, whether or not the user grants it now.
-    private func maybeShowOnboarding() {
-        guard !SettingsStore.shared.didOnboard, !AXIsProcessTrusted() else { return }
-        SettingsStore.shared.didOnboard = true
-        showWelcome()
     }
 
     @objc private func showWelcome() {
@@ -115,16 +111,20 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
             controller = existing
             controller.window?.deminiaturize(nil)
         } else {
-            controller = OnboardingWindowController()
+            controller = OnboardingWindowController(access: access, retry: { [weak self] in
+                self?.refreshAccess()
+            })
         }
         onboardingWindowController = controller
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
         controller.showWindow(nil)
         controller.window?.makeKeyAndOrderFront(nil)
+        updatePermissionTimer()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        SettingsStore.shared.saveTypingPace()
         DiagnosticLog.log("STOP terminating")
         // The log queue is async; without draining it the STOP line would be
         // lost to process exit.
@@ -136,13 +136,14 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
     /// notch. An accessory app has no Dock icon, so reopen is the only reliable way
     /// back in.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        openSettings()
+        refreshAccess()
+        if isEnabled && access.phase != .ready { showWelcome() }
+        else { openSettings() }
         return true
     }
 
     @objc private func settingsChanged() {
-        if isEnabled { ensureAccessibilityAndStart() } else { eventTap?.stop() }
-        updateMenuState()
+        refreshAccess()
     }
 
     // MARK: - Menu bar
@@ -158,27 +159,27 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
         }
 
         let menu = NSMenu()
-
-        let toggleItem = NSMenuItem(title: "Автопереключение", action: #selector(toggleEnabled), keyEquivalent: "")
-        toggleItem.state = isEnabled ? .on : .off
-        toggleItem.tag = 1
-        menu.addItem(toggleItem)
-
-        let statsItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-        statsItem.tag = 2
-        statsItem.isEnabled = false
-        menu.addItem(statsItem)
-
-        let pauseItem = NSMenuItem(title: "Пауза на 15 минут", action: #selector(togglePause), keyEquivalent: "")
-        pauseItem.tag = Self.pauseItemTag
-        menu.addItem(pauseItem)
-
+        @discardableResult
+        func add(_ title: String, _ symbol: String, _ action: Selector?, key: String = "") -> NSMenuItem {
+            let item = menu.addItem(withTitle: title, action: action, keyEquivalent: key)
+            item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            return item
+        }
+        let toggle = add("Автопереключение", "power", #selector(toggleEnabled))
+        toggle.state = isEnabled ? .on : .off
+        toggle.tag = Self.toggleItemTag
+        let stats = add("", "chart.bar", nil)
+        stats.isEnabled = false
+        stats.tag = Self.statsItemTag
+        add("Пауза на 15 минут", "pause.circle", #selector(togglePause)).tag = Self.pauseItemTag
         menu.addItem(.separator())
-        menu.addItem(NSMenuItem(title: "Добро пожаловать…", action: #selector(showWelcome), keyEquivalent: ""))
-        menu.addItem(NSMenuItem(title: "Настройки…", action: #selector(openSettings), keyEquivalent: ","))
-        menu.addItem(NSMenuItem(title: "Запускать при входе", action: #selector(toggleLaunchAtLogin), keyEquivalent: ""))
+        add("Настройки…", "gearshape", #selector(openSettings), key: ",")
+        add("Запускать при входе", "person.crop.circle", #selector(toggleLaunchAtLogin))
         menu.addItem(.separator())
-        menu.addItem(NSMenuItem(title: "Завершить Linotype", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        add("Добро пожаловать…", "hand.wave", #selector(showWelcome))
+        add("О Linotype", "info.circle", #selector(showAbout))
+        menu.addItem(.separator())
+        add("Завершить Linotype", "power.circle", #selector(NSApplication.terminate(_:)), key: "q")
 
         menu.delegate = self
         statusItem.menu = menu
@@ -192,6 +193,13 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
     private static let pauseItemTag = 3
     private func updateStatsItem() {
         statusItem?.menu?.item(withTag: 2)?.title = "Переключений: \(SettingsStore.shared.switchCount)"
+    }
+
+    @objc private func showAbout() {
+        let credits = NSMutableAttributedString(string: "Linotype на GitHub")
+        credits.addAttribute(.link, value: "https://github.com/dnbbch/linotype", range: NSRange(location: 0, length: credits.length))
+        NSApp.activate(ignoringOtherApps: true)
+        NSApp.orderFrontStandardAboutPanel(options: [.applicationName: "Linotype", .credits: credits])
     }
 
     @objc private func openSettings() {
@@ -222,6 +230,7 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
 
     private func updatePauseItem() {
         guard let item = statusItem.menu?.item(withTag: Self.pauseItemTag) else { return }
+        item.image = NSImage(systemSymbolName: isPaused ? "play.circle" : "pause.circle", accessibilityDescription: nil)
         if isPaused, let until = pausedUntil {
             let minutes = max(1, Int(ceil(until.timeIntervalSinceNow / 60)))
             item.title = "Возобновить (ещё \(minutes) мин)"
@@ -232,8 +241,8 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
 
     @objc private func toggleEnabled() {
         isEnabled.toggle()
-        if isEnabled { ensureAccessibilityAndStart() } else { eventTap?.stop() }
-        updateMenuState()
+        refreshAccess()
+        if isEnabled && access.phase != .ready { showWelcome() }
     }
 
     @objc private func togglePause() {
@@ -242,7 +251,7 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
 
     private func startPause() {
         pausedUntil = Date().addingTimeInterval(Self.pauseDuration)
-        eventTap?.stop()
+        refreshAccess()
         pauseTimer?.invalidate()
         // Fire slightly past the deadline so isPaused reads false when it runs.
         pauseTimer = Timer.scheduledTimer(withTimeInterval: Self.pauseDuration + 0.5, repeats: false) { [weak self] _ in
@@ -258,7 +267,7 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
         pausedUntil = nil
         // Restart through the normal path (re-checks permission, respects the
         // user's real enabled preference).
-        if isEnabled { ensureAccessibilityAndStart() }
+        refreshAccess()
         DiagnosticLog.log("PAUSE resume")
         updateMenuState()
     }
@@ -308,36 +317,43 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
         }
         eventTap = EventTap(layoutSwitcher: layoutSwitcher)
         eventTap.delegate = self
+        eventTap.review.statusItem = statusItem
         eventTap.review.read = { [weak self] in self?.paragraphTarget() }
         eventTap.review.buffer = { [weak self] in self?.eventTap.reviewText ?? "" }
-        // The tap is started by ensureAccessibilityAndStart() once permission exists.
     }
 
     // MARK: - Accessibility
 
-    /// Prompts for Accessibility and starts the tap once granted, polling every
-    /// 1.5 s so no relaunch is needed.
-    private func ensureAccessibilityAndStart() {
-        let options = [kAXTrustedCheckOptionPrompt.takeRetainedValue() as String: true]
-        // A rebuild changes the ad-hoc signature and silently drops the
-        // Accessibility grant — this line is the clue when switching stops.
-        let trusted = AXIsProcessTrustedWithOptions(options as CFDictionary)
-        DiagnosticLog.log("AX trusted=\(trusted)")
+    func applicationDidBecomeActive(_ notification: Notification) {
+        if eventTap != nil { refreshAccess() }
+    }
 
-        tryStartTap()
-        guard eventTap?.isRunning != true else { return }
-
-        permissionTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] timer in
-            guard let self else { timer.invalidate(); return }
+    // One silent check drives both the welcome window and keyboard handling.
+    private func refreshAccess() {
+        let enabled = isEnabled && !isPaused
+        let phase = AccessStatus.evaluate(trusted: AXIsProcessTrusted(), enabled: enabled) {
             self.tryStartTap()
-            if self.eventTap?.isRunning == true {
-                timer.invalidate()
-                self.permissionTimer = nil
-                // Permission just landed — the onboarding window has done its job.
-                self.onboardingWindowController?.close()
-                self.onboardingWindowController = nil
+            return self.eventTap.isRunning
+        }
+        if (!enabled || phase == .missing) && eventTap.isRunning { eventTap.stop() }
+        if phase != access.phase { access.phase = phase }
+        if phase == .ready && !SettingsStore.shared.didOnboard {
+            SettingsStore.shared.didOnboard = true
+        }
+        updateMenuState()
+        updatePermissionTimer()
+    }
+
+    private func updatePermissionTimer() {
+        let visible = onboardingWindowController?.window?.isVisible == true
+        if access.phase == .ready || ((!isEnabled || isPaused) && !visible) {
+            permissionTimer?.invalidate()
+            permissionTimer = nil
+        } else if permissionTimer == nil {
+            permissionTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] timer in
+                guard let self else { timer.invalidate(); return }
+                self.refreshAccess()
             }
-            self.updateMenuState()
         }
     }
 
@@ -476,16 +492,7 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
         }
         let replaceSelection = writable(kAXSelectedTextAttribute)
         guard writable(kAXSelectedTextRangeAttribute), replaceSelection || wholeField() else { return fallback("write") }
-        var caret = CFRange(location: original.caret, length: 0)
-        var raw: CFTypeRef?
-        var bounds = CGRect.zero
-        if let position = AXValueCreate(.cfRange, &caret),
-           AXUIElementCopyParameterizedAttributeValue(field, kAXBoundsForRangeParameterizedAttribute as CFString,
-                                                       position, &raw) == .success,
-           let raw, CFGetTypeID(raw) == AXValueGetTypeID() {
-            _ = AXValueGetValue(raw as! AXValue, .cgRect, &bounds)
-        }
-        return ParagraphTarget(paragraph: original, anchor: bounds.height > 0 ? bounds : nil, field: field,
+        return ParagraphTarget(paragraph: original, field: field,
                                isCurrent: { snapshot() == original }) { [weak self] result, newCaret in
             guard let self, snapshot() == original else { return false }
             if replaceSelection {
@@ -583,6 +590,7 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
                              prefix: (source: String, result: String)? = nil,
                              flexibleLeading: Bool = false,
                              record: ((String, String) -> Void)? = nil) -> Bool {
+        #if DEBUG
         let started = ProcessInfo.processInfo.systemUptime
         defer {
             let micros = Int((ProcessInfo.processInfo.systemUptime - started) * 1_000_000)
@@ -592,6 +600,7 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
                 SettingsStore.shared.count(.editMicros, by: micros)
             }
         }
+        #endif
         let element = axFocusedElement()
         var pid: pid_t = 0
         let owner = element.flatMap { field -> String? in
@@ -788,7 +797,10 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
               AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString, after as CFString) == .success else {
             return false
         }
-        layoutSwitcher.switchTo(dominantLayout(of: after))
+        let target = dominantLayout(of: after)
+        layoutSwitcher.switchTo(target)
+        let added = wordCount == 1 ? after[...] : after.prefix { !$0.isWhitespace }
+        SettingsStore.shared.recordSavings(added.filter { $0.isLetter }.count, target: target)
         DiagnosticLog.log("CONVERTTYPED")
         return true
     }
@@ -827,7 +839,7 @@ extension LinotypeApp: NSMenuDelegate {
     /// in System Settings, pause timer, counter) and rebuilds the dynamic sections.
     func menuWillOpen(_ menu: NSMenu) {
         setupLoginItem()
-        updateMenuState()
+        refreshAccess()
     }
 }
 
@@ -871,7 +883,7 @@ extension LinotypeApp: EventTapDelegate {
             result = yo + parts.suffix
         }
         lastCorrection = (original, result, separator, from, Date(), tap.inputGeneration)
-        noteAutoCorrection(original: original, corrected: result, from: from, to: from.opposite)
+        wordCredit = SettingsStore.shared.recordSavings(result.count, target: from.opposite)
     }
 
     func eventTap(_ tap: EventTap, didCompleteWord word: String, separator: Character) {
@@ -882,6 +894,7 @@ extension LinotypeApp: EventTapDelegate {
             if current == .ru, SettingsStore.shared.liveYo, let yo = yoficator.yoify(parts.word),
                replaceWord(word, with: yo + parts.suffix, separator: separator, target: current, automatic: true) {
                 lastCorrection = (word, yo + parts.suffix, separator, current, Date(), tap.inputGeneration)
+                wordCredit = SettingsStore.shared.recordSavings(SettingsStore.formattingCost(word, yo + parts.suffix))
             }
             return
         }
@@ -903,7 +916,7 @@ extension LinotypeApp: EventTapDelegate {
             }) {
                 DiagnosticLog.verbose("WORD \"\(word)\" leading-key=\(word.first!) branch=a ru=\(resolved) cur=\(current.short) decision=true")
                 DiagnosticLog.log("WORD decision=true")
-                noteAutoCorrection(original: word, corrected: resolved, from: current, to: .ru)
+                wordCredit = SettingsStore.shared.recordSavings(resolved.count, target: .ru)
                 announceSwitch(.ru)
                 return
             }
@@ -947,7 +960,7 @@ extension LinotypeApp: EventTapDelegate {
                 tap.updateQuoteEdit(original: source, replacement: result, separator: remaining)
                 let undo = source + (closes ? String(separator) : "")
                 lastCorrection = (undo, result, remaining, current, Date(), tap.inputGeneration)
-                noteAutoCorrection(original: word, corrected: corrected, from: current, to: lang)
+                wordCredit = SettingsStore.shared.recordSavings(corrected.count, target: lang)
                 announceSwitch(lang)
                 return
             }
@@ -960,7 +973,7 @@ extension LinotypeApp: EventTapDelegate {
                               automatic: true, prefix: context, record: { source, result in
                 self.lastCorrection = (source, result, separator, current, Date(), tap.inputGeneration)
             }) else { return }
-            noteAutoCorrection(original: word, corrected: corrected, from: current, to: lang)
+            wordCredit = SettingsStore.shared.recordSavings(corrected.count, target: lang)
             announceSwitch(lang)
             return
         }
@@ -969,6 +982,7 @@ extension LinotypeApp: EventTapDelegate {
         if SettingsStore.shared.liveYo, let yo = yoficator.yoify(parts.word) {
             if replaceWord(word, with: yo + parts.suffix, separator: separator, target: current, automatic: true) {
                 lastCorrection = (word, yo + parts.suffix, separator, current, Date(), tap.inputGeneration)
+                wordCredit = SettingsStore.shared.recordSavings(SettingsStore.formattingCost(word, yo + parts.suffix))
             }
         }
     }
@@ -979,15 +993,6 @@ extension LinotypeApp: EventTapDelegate {
             self?.updateStatsItem()
             self?.hud.show(lang.hudLabel)
             self?.playSwitchSound()
-        }
-    }
-
-    /// Count successful automatic replacements without storing words.
-    /// Called only from the two auto-switch branches, so manual switches and the
-    /// silent ёфикация path never inflate the numbers.
-    private func noteAutoCorrection(original: String, corrected: String, from: Language, to: Language) {
-        DispatchQueue.main.async {
-            SettingsStore.shared.recordCorrection(from: from, to: to, corrected: corrected)
         }
     }
 
@@ -1008,10 +1013,12 @@ extension LinotypeApp: EventTapDelegate {
         // a genuine manual switch of the current word instead.
         if let last = lastCorrection, last.generation == tap.inputGeneration, word == last.corrected,
            Date().timeIntervalSince(last.at) < 5.0 {
+            let credit = wordCredit
             lastCorrection = nil
             let layoutBeforeUndo = layoutSwitcher.currentLayout
             guard replaceWord(last.corrected, with: last.original, separator: last.separator,
                               target: last.fromLayout, automatic: false, undo: true) else { return nil }
+            SettingsStore.shared.reverse(credit)
             if last.fromLayout != layoutBeforeUndo {
                 let key = classifier.splitToken(last.original, current: last.fromLayout).word
                 Personalization.shared.feedback(latin: classifier.latinKey(key, current: last.fromLayout),
@@ -1033,6 +1040,7 @@ extension LinotypeApp: EventTapDelegate {
         DiagnosticLog.verbose("MANUAL \"\(word)\"→\"\(corrected)\"")
         guard replaceWord(word, with: corrected, separator: separator,
                           target: targetLayout, automatic: false) else { return nil }
+        if word != corrected { SettingsStore.shared.recordSavings(corrected.count, target: targetLayout) }
         Personalization.shared.feedback(latin: classifier.latinKey(parts.word, current: targetLayout.opposite),
             prefer: targetLayout, previous: tap.feedbackContext, app: tap.activeApp, undo: false)
         SettingsStore.shared.incrementSwitchCount()
@@ -1068,7 +1076,7 @@ extension LinotypeApp: EventTapDelegate {
         func finish(_ branch: String, corrected: String) {
             DiagnosticLog.verbose("WORD \"\(token)\" leading-key=\(leading) branch=\(branch) ru=\(corrected) cur=en decision=true")
             DiagnosticLog.log("WORD decision=true")
-            noteAutoCorrection(original: token, corrected: corrected, from: .en, to: .ru)
+            wordCredit = SettingsStore.shared.recordSavings(corrected.count, target: .ru)
             announceSwitch(.ru)
         }
         func record(_ start: Date) -> (String, String) -> Void {
@@ -1126,7 +1134,7 @@ extension LinotypeApp: EventTapDelegate {
 
         // A real selection → convert it, exactly as before.
         if let caret = axCaret(), caret.length > 0 {
-            convertSelection(transform: flip, hudLabel: "RU/EN", sound: true)
+            convertSelection(transform: flip, layout: true)
             return
         }
 
@@ -1154,11 +1162,11 @@ extension LinotypeApp: EventTapDelegate {
         DiagnosticLog.log("CONVERTTYPED fallback")
         convertTypedWordCount = 0  // no extend across the fallback path
         layoutSwitcher.selectWordLeft()
-        convertSelection(transform: flip, hudLabel: "RU/EN", sound: true)
+        convertSelection(transform: flip, layout: true)
     }
 
     func eventTapDidRequestSmartQuotes(_ tap: EventTap) {
-        convertSelection(transform: Typography.quoted, hudLabel: "«»", sound: false)
+        convertSelection(transform: Typography.quoted, layout: false)
     }
 
     func eventTapDidRequestPlainPaste(_ tap: EventTap) {
@@ -1168,7 +1176,7 @@ extension LinotypeApp: EventTapDelegate {
     /// Copies the selection, applies `transform`, and pastes the result back,
     /// restoring the clipboard afterwards. Does nothing if nothing is selected or
     /// the transform is a no-op.
-    private func convertSelection(transform: @escaping (String) -> String, hudLabel: String, sound: Bool) {
+    private func convertSelection(transform: @escaping (String) -> String, layout: Bool) {
         DispatchQueue.main.async {
             let pb = NSPasteboard.general
             let saved = ClipboardSnapshot(pb)
@@ -1198,11 +1206,17 @@ extension LinotypeApp: EventTapDelegate {
                 }
                 guard pb.changeCount == copied else { return }
                 pb.clearContents()
-                pb.setString(converted, forType: .string)
+                guard pb.setString(converted, forType: .string) else { saved.restore(pb, ifUnchanged: pb.changeCount); return }
                 let written = pb.changeCount
                 self.layoutSwitcher.sendCommand(keyCode: 0x09)  // ⌘V
-                self.hud.show(hudLabel)
-                if sound { self.playSwitchSound() }
+                self.hud.show(layout ? "RU/EN" : "«»")
+                if layout {
+                    self.playSwitchSound()
+                    let changed = zip(selected, converted).filter { $0 != $1 }.count
+                    SettingsStore.shared.recordSavings(changed, target: self.dominantLayout(of: converted))
+                } else {
+                    SettingsStore.shared.recordSavings(SettingsStore.formattingCost(selected, converted))
+                }
 
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                     saved.restore(pb, ifUnchanged: written)
@@ -1356,4 +1370,31 @@ extension LinotypeApp {
             saved.restore(pb, ifUnchanged: writtenChange)
         }
     }
+}
+
+@MainActor
+func returnToMenuBar(closing window: NSWindow?) {
+    let otherWindows = NSApp.windows.contains {
+        $0 !== window && ($0.isVisible || $0.isMiniaturized) && $0.styleMask.contains(.titled) && !($0 is NSPanel)
+    }
+    if !otherWindows { NSApp.setActivationPolicy(.accessory) }
+}
+
+/// Keep HUD panels nonactivating and delegate material rendering to AppKit.
+func hudSurface(_ content: NSView) -> NSView {
+    let bounds = NSRect(origin: .zero, size: content.frame.size)
+    if #available(macOS 26, *), !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
+        let glass = NSGlassEffectView(frame: bounds)
+        glass.cornerRadius = bounds.height / 2
+        glass.contentView = content
+        return glass
+    }
+    let blur = NSVisualEffectView(frame: bounds)
+    blur.material = .hudWindow
+    blur.state = .active
+    blur.wantsLayer = true
+    blur.layer?.cornerRadius = 12
+    blur.layer?.masksToBounds = true
+    blur.addSubview(content)
+    return blur
 }

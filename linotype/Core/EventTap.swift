@@ -98,10 +98,11 @@ final class EventTap {
     private var recentChars: [Character] = []
     private(set) var previousWord: String?
     private(set) var feedbackContext: String?
+    private var previousPrintableKey: CGEventTimestamp?
     private var lastKeyTime: TimeInterval = 0
     private(set) var quickTyping = false
     var activeApp: String { frontmostBundleID ?? "?" }
-    private var typographyUndo: (rendered: String, raw: String, generation: Int)?
+    private var typographyUndo: (rendered: String, raw: String, generation: Int, credit: SettingsStore.Credit?)?
 
     // Quote keystroke immediately after linotype inserted a typographic
     // quote — within this window the repeat reverts it to a straight ".
@@ -137,7 +138,13 @@ final class EventTap {
     // Refreshed via notifications instead of per event: rebuilding the exclusion
     // set from UserDefaults and querying NSWorkspace are both too expensive for
     // a path that runs on every keystroke.
-    private var excludedBundleIDs = SettingsStore.shared.excludedBundleIDs
+    // Keep Linotype’s own windows out of corrections, learning and typing statistics.
+    private static var excludedApps: Set<String> {
+        var ids = SettingsStore.shared.excludedBundleIDs
+        if let ownID = Bundle.main.bundleIdentifier { ids.insert(ownID) }
+        return ids
+    }
+    private var excludedBundleIDs = EventTap.excludedApps
     private var frontmostBundleID: String?
 
     // Last logged secure-input state, so only the on/off transitions hit the log
@@ -150,12 +157,14 @@ final class EventTap {
     private let layoutSwitcher: LayoutSwitcher
     let review = ParagraphReview()
 
+    #if DEBUG
     // Rolling cost sample of syncWithSystem(). Batched into the stats and the
     // verbose log every 200 keystrokes — a per-keystroke UserDefaults write or
     // log line would cost more than the call being measured.
     private var syncSamples = 0
     private var syncTotalMicros = 0
     private var syncMaxMicros = 0
+    #endif
 
     private var settingsObserver: NSObjectProtocol?
     private var appActivationObserver: NSObjectProtocol?
@@ -169,7 +178,7 @@ final class EventTap {
             forName: .linotypeSettingsChanged, object: nil, queue: .main
         ) { [weak self] _ in
             self?.resetContext()
-            self?.excludedBundleIDs = SettingsStore.shared.excludedBundleIDs
+            self?.excludedBundleIDs = Self.excludedApps
         }
         layoutChangeObserver = DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String),
@@ -335,6 +344,7 @@ final class EventTap {
         }
 
         if keyCode == 0x33 {  // Backspace
+            previousPrintableKey = nil
             review.typed()
             previousWord = nil
             feedbackContext = nil
@@ -383,11 +393,15 @@ final class EventTap {
         // (it is async and can be coalesced away entirely). If it changed, the
         // buffered word was assembled under the previous table — discard it and
         // continue with the new one instead of mixing two tables.
+        #if DEBUG
         let syncStart = DispatchTime.now()
+        #endif
         if layoutSwitcher.syncWithSystem() {
             resetContext(keepParagraph: true)
         }
+        #if DEBUG
         noteSyncCost(micros: Int(Double(DispatchTime.now().uptimeNanoseconds - syncStart.uptimeNanoseconds) / 1000))
+        #endif
 
         guard var char = translated ?? keyCodeToChar(event: event) else {
             resetContext()
@@ -404,6 +418,18 @@ final class EventTap {
            scalar.value < 0x20 || scalar.value == 0x7F || (0xF700...0xF8FF).contains(scalar.value) {
             resetContext()
             return
+        }
+
+        // Use the physical event clock so time spent processing a correction
+        // does not change the estimate. The privacy and shortcut guards run first.
+        let stamp = event.timestamp
+        if event.getIntegerValueField(.keyboardEventAutorepeat) != 0 || stamp == 0 {
+            previousPrintableKey = nil
+        } else {
+            if let previous = previousPrintableKey, stamp > previous {
+                SettingsStore.shared.sampleTypingInterval(Double(stamp - previous) / 1_000_000_000)
+            }
+            previousPrintableKey = stamp
         }
 
         // Verbose keystroke trace: the char before smart-quote/typography edits,
@@ -435,6 +461,7 @@ final class EventTap {
                     // field never sees a second smart quote.
                     DiagnosticLog.verbose("QUOTE revert → '\"'")
                     delegate?.eventTap(self, substituteDeletingLast: revert.rendered.count, with: "\"")
+                    SettingsStore.shared.reverse(typographyUndo?.credit)
                     recentChars.removeLast()
                     recentChars.append("\"")
                     literalPair = true
@@ -462,7 +489,7 @@ final class EventTap {
                     char = quote
                     var unit = String(quote).utf16.first!
                     event.keyboardSetUnicodeString(stringLength: 1, unicodeString: &unit)
-                    typographyUndo = (String(quote), "\"", inputGeneration)
+                    typographyUndo = (String(quote), "\"", inputGeneration, options.recordSavings(1))
                     // Only openings and the inch mark arm the straight-revert;
                     // repeats over closings must keep closing.
                     if "«„″".contains(quote) {
@@ -484,7 +511,7 @@ final class EventTap {
             delegate?.eventTap(self, substituteDeletingLast: count, with: output)
             recentChars.removeLast(count + 1)
             recentChars.append(contentsOf: output)
-            typographyUndo = (output, raw, inputGeneration)
+            typographyUndo = (output, raw, inputGeneration, options.recordSavings(SettingsStore.formattingCost(raw, output)))
             quoteRevert = nil
             consumedKey = true
             textBuffer.clear()
@@ -622,6 +649,7 @@ final class EventTap {
         leadingKeyChar = nil
         leadingKeyContext = nil
         lastKeyTime = 0
+        previousPrintableKey = nil
         lastCompletedWord = ""
         lastSeparator = nil
         inputGeneration &+= 1
@@ -691,6 +719,7 @@ final class EventTap {
         leadingKeyChar = nil
         leadingKeyContext = nil
         if let edit = typographyUndo, edit.generation == inputGeneration {
+            SettingsStore.shared.reverse(edit.credit)
             SettingsStore.shared.count(.undo)
             delegate?.eventTap(self, substituteDeletingLast: edit.rendered.count, with: edit.raw)
             resetContext()
@@ -718,6 +747,7 @@ final class EventTap {
         }
     }
 
+    #if DEBUG
     /// Batches syncWithSystem() cost samples into the statistics and (verbose)
     /// log, so the per-keystroke price of the resync stays observable without
     /// paying for a UserDefaults write or a log line on every key.
@@ -739,6 +769,7 @@ final class EventTap {
         }
         DiagnosticLog.verbose("SYNC samples=\(samples) avg_us=\(total / samples) max_us=\(maxMicros)")
     }
+    #endif
 
     private func keyCodeToChar(event: CGEvent) -> Character? {
         guard let dataRef = layoutSwitcher.translationLayoutData() else { return nil }

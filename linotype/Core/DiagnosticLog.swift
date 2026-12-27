@@ -9,6 +9,7 @@ import Foundation
 /// on for a temporary session. Never logs secure fields or excluded apps (those paths bail
 /// earlier).
 enum DiagnosticLog {
+    #if DEBUG
 
     private static let queue = DispatchQueue(label: "com.linotype.diaglog", qos: .utility)
     private static let maxBytes: UInt64 = 12 * 1024 * 1024
@@ -87,4 +88,10 @@ enum DiagnosticLog {
             handle?.write(data)
         }
     }
+    #else
+    // Keep call sites lazy. Release builds have no file writer or diagnostic queue.
+    static func log(_ message: @autoclosure () -> String) {}
+    static func verbose(_ message: @autoclosure () -> String) {}
+    static func flush() {}
+    #endif
 }

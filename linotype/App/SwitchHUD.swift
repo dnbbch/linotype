@@ -31,11 +31,11 @@ final class SwitchHUD {
         // Already on screen: just extend, don't re-animate (no flicker).
         if visible { return }
         visible = true
-        position(panel)
+        panel.setFrame(menuHintFrame(size: panel.frame.size, item: statusItem), display: false)
         panel.alphaValue = 0
         panel.orderFrontRegardless()
         NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.14
+            ctx.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.14
             ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
             panel.animator().alphaValue = 1
         }
@@ -44,7 +44,7 @@ final class SwitchHUD {
     private func fadeOut() {
         guard let panel else { return }
         NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.45
+            ctx.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.45
             ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
             panel.animator().alphaValue = 0
         } completionHandler: { [weak self] in
@@ -68,13 +68,7 @@ final class SwitchHUD {
         panel.ignoresMouseEvents = true
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
 
-        let blur = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
-        blur.material = .hudWindow
-        blur.state = .active
-        blur.wantsLayer = true
-        blur.layer?.cornerRadius = 9
-        blur.layer?.masksToBounds = true
-
+        let blur = NSView(frame: NSRect(origin: .zero, size: size))
         let lbl = NSTextField(labelWithString: "")
         lbl.font = .systemFont(ofSize: 16, weight: .semibold)
         lbl.alignment = .center
@@ -87,31 +81,7 @@ final class SwitchHUD {
         ])
         self.label = lbl
 
-        panel.contentView = blur
+        panel.contentView = hudSurface(blur)
         return panel
-    }
-
-    /// Positions the plaque under the menu-bar icon, or top-center of the main
-    /// screen as a fallback.
-    private func position(_ panel: NSPanel) {
-        let s = panel.frame.size
-
-        if let win = statusItem?.button?.window {
-            let f = win.frame
-            var x = f.midX - s.width / 2
-            var y = f.minY - s.height - 6
-            if let screen = NSScreen.screens.first(where: { $0.frame.intersects(f) }) ?? NSScreen.main {
-                let sf = screen.frame
-                x = min(max(x, sf.minX + 8), sf.maxX - s.width - 8)
-                y = min(max(y, sf.minY + 8), sf.maxY - s.height - 8)
-            }
-            panel.setFrameOrigin(NSPoint(x: x, y: y))
-            return
-        }
-
-        if let screen = NSScreen.main {
-            let f = screen.visibleFrame
-            panel.setFrameOrigin(NSPoint(x: f.midX - s.width / 2, y: f.maxY - s.height - 12))
-        }
     }
 }
