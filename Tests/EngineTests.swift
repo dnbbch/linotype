@@ -52,6 +52,7 @@ struct EngineTests {
         var date = Date()
         defaults.set(true, forKey: "verboseLogging")
         let settings = SettingsStore(defaults: defaults, now: { date })
+        #if DEBUG
         settings.diagnosticLogging = true
         precondition(!settings.verboseLogging)
         settings.verboseLogging = true
@@ -61,6 +62,46 @@ struct EngineTests {
         settings.verboseLogging = true
         settings.diagnosticLogging = false
         precondition(!settings.verboseLogging)
+        #else
+        defaults.set(true, forKey: "diagnosticLogging")
+        precondition(!settings.diagnosticLogging)
+        #endif
+        let originalDate = date
+        settings.keystrokesSaved = 236
+        precondition(settings.lastSevenDays.allSatisfy { $0.count == nil })
+        settings.recordSavings(4, target: .en)
+        precondition(settings.estimatedSecondsSaved == 60)
+        date = Calendar.current.date(byAdding: .day, value: 2, to: date)!
+        settings.recordSavings(2, target: .ru)
+        precondition(settings.lastSevenDays.compactMap(\.count) == [1, 0, 1])
+        date = Calendar.current.date(byAdding: .day, value: 5, to: date)!
+        settings.recordSavings(3, target: .ru)
+        precondition(settings.lastSevenDays.compactMap(\.count) == [0, 1, 0, 0, 0, 0, 1])
+        settings.resetStatistics()
+        precondition(settings.estimatedSecondsSaved == 0 && settings.lastSevenDays.allSatisfy { $0.count == nil })
+        let manual = settings.recordSavings(8, target: .ru)
+        precondition(settings.estimatedSecondsSaved == 2 && settings.switchesEnToRu == 1)
+        let cost = SettingsStore.formattingCost("Это еще один пример...", "Это ещё один пример…")
+        precondition(cost == 4)
+        let typography = settings.recordSavings(cost)
+        precondition(settings.estimatedSecondsSaved == 3 && settings.typographyCount == 1)
+        settings.reverse(typography)
+        precondition(settings.lastSevenDays.last?.count == 1 && settings.keystrokesSaved == 8)
+        settings.resetStatistics()
+        settings.recordSavings(1)
+        settings.reverse(manual)
+        precondition(settings.keystrokesSaved == 1)
+        settings.resetStatistics()
+        settings.keystrokesSaved = 120
+        for _ in 0..<39 { settings.sampleTypingInterval(0.5) }
+        for invalid in [0.0, 0.01, 1.6, 60, Double.nan] { settings.sampleTypingInterval(invalid) }
+        precondition(settings.charactersPerMinute == nil && settings.estimatedSecondsSaved == 30)
+        settings.sampleTypingInterval(0.5)
+        precondition(settings.charactersPerMinute == 120 && settings.estimatedSecondsSaved == 60)
+        precondition(SettingsStore(defaults: defaults).charactersPerMinute == 120)
+        settings.resetStatistics()
+        precondition(settings.charactersPerMinute == nil && SettingsStore(defaults: defaults).charactersPerMinute == nil)
+        date = originalDate
         let prefs = Personalization(defaults: defaults, now: { date })
         let alias = "vexlyn"
         let alt = c.correct(word: alias, targetLayout: .ru)

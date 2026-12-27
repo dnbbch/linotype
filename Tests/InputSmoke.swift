@@ -207,7 +207,8 @@ final class LayoutSwitcher {
                 else if ch.isLetter { (key, shift) = (Character(ch.lowercased()), ch.isUppercase) }
                 else { (key, shift) = (ch, false) }
                 let event = CGEvent(keyboardEventSource: nil, virtualKey: keycodes[key] ?? 0, keyDown: true)!
-                if shift { event.flags = .maskShift }
+                // Do not inherit modifiers held on the physical keyboard.
+                event.flags = shift ? .maskShift : []
                 // Freshly created events carry their ASCII default string; if the
                 // tap rewrote it (smart quotes), the field receives that instead
                 // of the layout translation.
@@ -333,6 +334,13 @@ final class LayoutSwitcher {
         app.readQuoteTarget = { QuoteTarget(prefix: $0, replace: { _ in false }) }
         check(#""Привет""#, .en, #""Привет""#, switchAt: [1: .ru])
         let settings = SettingsStore.shared
+        let beforeManual = settings.keystrokesSaved
+        tap.handleMouseDown()
+        layout.switchTo(.en)
+        layout.buffer = "ghbdtn"
+        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+        precondition(app.eventTap(tap, didReceiveDoubleShift: "ghbdtn", separator: nil) == "привет")
+        precondition(settings.keystrokesSaved == beforeManual + 6)
         settings.typographyMode = .afterPause
         Personalization.shared.reset() // isolate this mode from earlier simulated user undos
         settings.excludedBundleIDs = []
@@ -341,11 +349,11 @@ final class LayoutSwitcher {
         var text = layout.buffer
         var hint: String?
         var writes = 0
-        tap.review.display = { title, _ in hint = title }
+        tap.review.display = { title in hint = title }
         tap.review.read = {
             let value = text
             let snapshot = ReviewParagraph(value as NSString, selection: NSRange(location: value.utf16.count, length: 0))!
-            return ParagraphTarget(paragraph: snapshot, anchor: nil, field: nil, isCurrent: { text == value }) { result, _ in
+            return ParagraphTarget(paragraph: snapshot, field: nil, isCurrent: { text == value }) { result, _ in
                 writes += 1
                 text = result
                 return true
@@ -362,12 +370,15 @@ final class LayoutSwitcher {
         waitForHint()
         precondition(hint != nil, "no suggestion after pause")
         precondition(writes == 0, "unexpected edit before shortcut")
+        let beforeReview = settings.keystrokesSaved
         precondition(tap.applyReview(), "shortcut rejected")
         wait(0.1)
+        precondition(settings.keystrokesSaved > beforeReview)
         precondition(text == "«ёлка» — 5–10…" && writes == 1, text)
         precondition(tap.applyReview())
         wait(0.1)
         precondition(text == layout.buffer && writes == 2 && hint == nil)
+        precondition(settings.keystrokesSaved == beforeReview)
         tap.review.typed()
         waitForHint()
         text = "different field"
@@ -417,6 +428,43 @@ final class LayoutSwitcher {
         // Exercise the real segmented control without opening a window or
         // posting any events to another application.
         _ = NSApplication.shared
+        let sortedApps = ExcludedApplication.sorted(["org.example.App10", "org.example.App2"])
+        precondition(sortedApps.map(\.id) == ["org.example.App2", "org.example.App10"])
+        let access = AccessStatus()
+        var starts = 0
+        func checkAccess(_ trusted: Bool, _ enabled: Bool, _ success: Bool) -> AccessStatus.Phase {
+            AccessStatus.evaluate(trusted: trusted, enabled: enabled) {
+                starts += 1
+                return success
+            }
+        }
+        precondition(checkAccess(false, true, true) == .missing)
+        precondition(checkAccess(true, false, false) == .ready && starts == 0)
+        precondition(checkAccess(true, true, false) == .startFailed)
+        precondition(checkAccess(true, true, true) == .ready && starts == 2)
+        precondition(checkAccess(false, true, true) == .missing && starts == 2)
+        precondition(access.shouldPresent(firstLaunch: false, enabled: true))
+        precondition(!access.shouldPresent(firstLaunch: false, enabled: false))
+        let onboarding = OnboardingWindowController(access: access, retry: {}, openSettings: {})
+        let initialSize = onboarding.window!.frame.size
+        onboarding.window!.contentView!.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+        precondition(onboarding.window!.frame.size == initialSize, "Expected \(initialSize), got \(onboarding.window!.frame.size)")
+        onboarding.requestAccess()
+        access.phase = .ready
+        wait(0.25)
+        let welcomeContent = onboarding.window!.contentView!
+        precondition(welcomeContent.frame.height == welcomeContent.fittingSize.height)
+        let reopened = OnboardingWindowController(access: access, retry: {})
+        precondition(onboarding.window!.frame.height > reopened.window!.frame.height,
+                     "The permission confirmation must have its own space")
+        precondition(access.shouldPresent(firstLaunch: true, enabled: true))
+        precondition(!access.shouldPresent(firstLaunch: false, enabled: true))
+        precondition(onboarding.window!.frame.width == initialSize.width)
+        access.phase = .missing
+        wait(0.25)
+        precondition(onboarding.window!.frame.size == initialSize, "Expected \(initialSize), got \(onboarding.window!.frame.size)")
+        print("First launch, lost permission, retry and welcome transitions passed")
         let controller = SettingsWindowController()
         let content = controller.window!.contentView!
         func descendants(_ view: NSView) -> [NSView] {
@@ -431,6 +479,15 @@ final class LayoutSwitcher {
         }
         let textItem = toolbar.items.first { $0.label == "Текст" }!
         precondition(NSApp.sendAction(textItem.action!, to: textItem.target, from: textItem))
+        func waitForControls(_ ready: () -> Bool) {
+            let deadline = Date().addingTimeInterval(2)
+            while !ready() && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+                content.layoutSubtreeIfNeeded()
+            }
+            precondition(ready(), "Settings controls did not finish updating")
+        }
+        waitForControls { descendants(content).contains { $0 is NSSegmentedControl } }
         for mode in [1, 0] {
             content.layoutSubtreeIfNeeded()
             let toggle = descendants(content).compactMap { $0 as? NSSegmentedControl }.first!
@@ -438,11 +495,16 @@ final class LayoutSwitcher {
             toggle.selectedSegment = mode
             precondition(toggle.sendAction(toggle.action, to: toggle.target))
             content.layoutSubtreeIfNeeded()
-            let labels = descendants(content).compactMap { ($0 as? NSTextField)?.stringValue }
-            precondition(labels.contains("Лишние и неразрывные пробелы") == (mode == 1))
+            waitForControls { descendants(content).filter { $0 is NSSwitch }.count == 5 + mode }
             precondition(settings.typographyMode == (mode == 1 ? .afterPause : .live))
         }
-        print("Settings mode selector passed")
+        let prefs = controller.preferences
+        let excluded = settings.excludedBundleIDs
+        prefs.exclude("org.example.TestEditor", enabled: true)
+        precondition(settings.excludedBundleIDs.contains("org.example.TestEditor"))
+        prefs.exclude("org.example.TestEditor", enabled: false)
+        precondition(settings.excludedBundleIDs == excluded)
+        print("Settings mode selector and exclusions passed")
         if CommandLine.arguments.contains("--fields") {
             settings.typographyMode = .afterPause
             FieldTests.run(tap)

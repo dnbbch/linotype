@@ -10,5 +10,8 @@ for suite in WordEditTests LetterTests Stage2Tests EngineTests TypographyTests P
     swiftc linotype/Core/{TextBuffer,Classifier,Settings,Typography,ParagraphFormatter,Personalization,Yoficator,PlainPaste}.swift "$model" "Tests/$suite.swift" -o "$out/$suite"
     "$out/$suite"
 done
+# Exercise the opt-in logging settings that are absent from Release.
+swiftc -D DEBUG linotype/Core/{TextBuffer,Classifier,Settings,Typography,ParagraphFormatter,Personalization,Yoficator,PlainPaste}.swift "$model" Tests/EngineTests.swift -o "$out/DebugEngineTests"
+"$out/DebugEngineTests"
 swiftc linotype/Core/LayoutSwitcher.swift Tests/LayoutTests.swift -o "$out/LayoutTests"
 "$out/LayoutTests"

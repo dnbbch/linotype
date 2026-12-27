@@ -48,7 +48,7 @@ enum FieldTests {
             }
             tap.review.read = {
                 guard let original = current() else { return nil }
-                return ParagraphTarget(paragraph: original, anchor: nil, field: nil, isCurrent: { current() == original }) { newText, caret in
+                return ParagraphTarget(paragraph: original, field: nil, isCurrent: { current() == original }) { newText, caret in
                     guard current() == original else { return false }
                     editor.setAccessibilitySelectedTextRange(original.range)
                     guard editor.accessibilitySelectedText() == original.text else { return false }
