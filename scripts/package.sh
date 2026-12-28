@@ -5,10 +5,12 @@ dd="$PWD/build/Package.noindex"
 # Preserve the signing identity of the installed development build across rebuilds.
 installed=/Applications/Linotype.app
 requirement=""
+permanent=no
 if [[ "${LINOTYPE_PUBLIC:-0}" == 1 ]]; then
     case "${LINOTYPE_SIGN_IDENTITY:-}" in
-        ""|"Developer ID Application"*) ;;
-        *) echo "Public builds require Developer ID Application or ad hoc signing." >&2; exit 1 ;;
+        "") permanent=yes ;;
+        "Developer ID Application"*) ;;
+        *) echo "Public builds require Developer ID Application or the pinned Linotype certificate." >&2; exit 1 ;;
     esac
 elif [[ -z "${LINOTYPE_SIGN_IDENTITY:-}" && -d "$installed" ]]; then
     details=$(codesign -dv --verbose=4 "$installed" 2>&1 || true)
@@ -40,6 +42,9 @@ app="$stage/Linotype.app"
 ditto "$dd/Build/Products/Release/linotype.app" "$app"
 version=$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")
 name="Linotype-$version.dmg"
+if [[ "${permanent:-no}" == yes ]]; then
+    bash scripts/sign-local.sh "$app"
+fi
 codesign --verify --deep --strict "$app"
 if [[ -n "$requirement" ]]; then
     codesign --verify -R="$requirement" "$app"
