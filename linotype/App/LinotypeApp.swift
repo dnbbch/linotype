@@ -16,7 +16,9 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
     private(set) var layoutSwitcher: LayoutSwitcher!
     private let quickMenu = NSMenu()
     #if !INPUT_TESTS
-    private lazy var updates = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
+    private var updateTimer: Timer?
+    private var badge: NSView?
+    private lazy var updates = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: self, userDriverDelegate: nil)
     #endif
     private lazy var panel = MenuPanel(access: access, retry: { [weak self] in self?.refreshAccess() },
                                       pause: { [weak self] in self?.togglePause() },
@@ -103,6 +105,10 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
         }
         DiagnosticLog.log("START build=\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?")")
         setupMenuBar()
+        #if !INPUT_TESTS
+        panel.updatePreferenceChanged = { [weak self] in self?.configureUpdateChecks($0) }
+        configureUpdateChecks(UserDefaults.standard.bool(forKey: "showUpdateBadge"))
+        #endif
         setupComponents()
         setupLoginItem()
         let firstLaunch = !SettingsStore.shared.didOnboard
@@ -125,7 +131,7 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
     }
 
     @objc private func showWelcome() { present(.welcome) }
-    @objc private func openSettings() { present(.settings(.general)) }
+    @objc private func openSettings() { present(.settings(panel.lastPage)) }
     @objc private func showAbout() { present(.about) }
 
     private func present(_ route: PanelRoute) {
@@ -1405,3 +1411,52 @@ func hudSurface(_ content: NSView) -> NSView {
     blur.addSubview(content)
     return blur
 }
+
+#if !INPUT_TESTS
+extension LinotypeApp: SPUUpdaterDelegate {
+    private func configureUpdateChecks(_ enabled: Bool) {
+        updateTimer?.invalidate()
+        updateTimer = nil
+        guard enabled else { showUpdate(false); return }
+        let interval: TimeInterval = 24 * 3600
+        let last = UserDefaults.standard.object(forKey: "lastLinotypeUpdateCheck") as? Date ?? .distantPast
+        let timer = Timer(fire: min(last.addingTimeInterval(interval), Date().addingTimeInterval(interval)),
+                          interval: interval, repeats: true) { [weak self] _ in
+            guard let self, self.updates.updater.canCheckForUpdates else { return }
+            UserDefaults.standard.set(Date(), forKey: "lastLinotypeUpdateCheck")
+            self.updates.updater.checkForUpdateInformation()
+        }
+        timer.tolerance = 300
+        RunLoop.main.add(timer, forMode: .default)
+        updateTimer = timer
+        let found = UserDefaults.standard.integer(forKey: "availableLinotypeBuild")
+        let current = Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "") ?? 0
+        showUpdate(found > current)
+    }
+
+    private func showUpdate(_ available: Bool) {
+        panel.updateAvailable = available
+        badge?.removeFromSuperview()
+        badge = nil
+        guard let button = statusItem.button else { return }
+        button.setAccessibilityLabel(available ? "Linotype, доступно обновление" : "Linotype")
+        guard available else { return }
+        let dot = NSImageView(image: NSImage(systemSymbolName: "circle.fill", accessibilityDescription: nil)!)
+        dot.contentTintColor = .systemOrange
+        dot.frame = NSRect(x: button.bounds.width - 7, y: button.bounds.height - 8, width: 6, height: 6)
+        dot.autoresizingMask = [.minXMargin, .minYMargin]
+        button.addSubview(dot)
+        badge = dot
+    }
+
+    func updater(_ updater: SPUUpdater, didFindValidUpdate item: SUAppcastItem) {
+        UserDefaults.standard.set(Int(item.versionString) ?? 0, forKey: "availableLinotypeBuild")
+        showUpdate(updateTimer != nil)
+    }
+
+    func updaterDidNotFindUpdate(_ updater: SPUUpdater, error: Error) {
+        UserDefaults.standard.removeObject(forKey: "availableLinotypeBuild")
+        showUpdate(false)
+    }
+}
+#endif

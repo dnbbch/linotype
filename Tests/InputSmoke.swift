@@ -449,7 +449,10 @@ final class LayoutSwitcher {
         precondition(!access.shouldPresent(firstLaunch: false, enabled: false))
         NSApp.setActivationPolicy(.accessory)
         NSApp.finishLaunching()
-        let controller = MenuPanel(access: access, retry: {}, pause: {}, checkUpdates: {}, openSettings: {})
+        let suite = "LinotypePanelTests." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let controller = MenuPanel(access: access, retry: {}, pause: {}, checkUpdates: {}, defaults: defaults, openSettings: {})
         let content = controller.contentView
         let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         status.button?.image = NSImage(systemSymbolName: "keyboard", accessibilityDescription: nil)
@@ -503,11 +506,15 @@ final class LayoutSwitcher {
             precondition(content.documentView!.frame.width == 460 && content.frame.height <= 680)
             print("Panel", destination.title, content.frame.size, content.documentView!.fittingSize)
         }
-        guard let tabs = descendants(content).compactMap({ $0 as? NSSegmentedControl }).first(where: { $0.segmentCount == 5 }) else {
-            preconditionFailure("Missing settings tabs")
+        for (index, page) in SettingsPage.allCases.enumerated() {
+            precondition(panelKey(18, String(index + 1), .command))
+            precondition(controller.route == .settings(page))
         }
-        tabs.selectedSegment = 2
-        precondition(tabs.sendAction(tabs.action, to: tabs.target))
+        precondition(!panelKey(22, "6", .command))
+        controller.back()
+        precondition(!panelKey(18, "1", .command))
+        precondition(panelKey(43, ",", .command) && controller.route == .settings(.stats))
+        precondition(panelKey(20, "3", .command))
         wait(0.25)
         precondition(controller.route == .settings(.text))
         func waitForControls(_ ready: () -> Bool) {

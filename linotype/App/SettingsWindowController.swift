@@ -83,10 +83,7 @@ struct ExcludedApplication: Identifiable {
 }
 
 private struct SettingsContent: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var selectedApp: String?
-    @State private var chartVisible = false
-    private var feedback: Animation? { reduceMotion ? nil : .easeInOut(duration: 0.18) }
 
     @ObservedObject var model: Preferences
     let page: SettingsPage
@@ -234,7 +231,6 @@ private struct SettingsContent: View {
                 settingToggle("Буква ё в однозначных словах", isOn: model.binding(\.smartYo, notify: true))
                 if paused { settingToggle("Лишние и неразрывные пробелы", isOn: model.binding(\.reviewSpacing, notify: true)) }
             }
-            .animation(feedback, value: paused)
             block("Сочетания клавиш") {
                 settingRow("Сменить раскладку выделения") { Text("⌘⌥L") }
                 settingRow("Оформить кавычки в выделении") { Text("⌘⌥'") }
@@ -332,8 +328,6 @@ private struct SettingsContent: View {
                     }.monospacedDigit()
                 }
                 .contentTransition(.numericText())
-                .animation(feedback, value: s.keystrokesSaved)
-                .animation(feedback, value: s.savedTimeLabel)
                 .help("Оценка по числу исправленных символов. Учитываются ручные и автоматические исправления и типографика.")
             }
             HStack(spacing: 6) {
@@ -353,15 +347,12 @@ private struct SettingsContent: View {
                 } else {
                     Chart(days, id: \.date) { day in
                         BarMark(x: .value("День", day.date, unit: .day),
-                                y: .value("Исправления", (chartVisible || reduceMotion) ? (day.count ?? 0) : 0), width: .ratio(0.58))
+                                y: .value("Исправления", day.count ?? 0), width: .ratio(0.58))
                             .foregroundStyle(Color.accentColor.gradient)
                             .cornerRadius(5)
                             .annotation(position: .top) {
                                 Text(day.count.map(String.init) ?? "–").font(.caption.monospacedDigit())
                             }
-                    }
-                    .onAppear {
-                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.28)) { chartVisible = true }
                     }
                     .chartYAxis(.hidden)
                     .chartYScale(domain: 0...max(1.0, Double(peak) * 1.32))
@@ -438,10 +429,98 @@ enum PanelRoute: Equatable {
     }
 }
 
+private struct PanelIcon: View {
+    let symbol: String
+    let title: String
+    let action: () -> Void
+
+    var body: some View {
+        let button = Button(action: action) {
+            Image(systemName: symbol).font(.system(size: 13, weight: .medium))
+                .frame(width: 18, height: 18)
+        }
+        .linotypeButton()
+        .help(title).accessibilityLabel(title)
+        if #available(macOS 14, *) {
+            button.buttonBorderShape(.circle).frame(width: 32, height: 32)
+        } else {
+            button
+        }
+    }
+}
+
+private struct PanelHeader: View {
+    let route: PanelRoute
+    let navigate: (PanelRoute) -> Void
+    let close: () -> Void
+    @State private var hovered: SettingsPage?
+
+    var body: some View {
+        VStack(spacing: 14) {
+            ZStack {
+                Text(route.title).font(.headline)
+                HStack {
+                    PanelIcon(symbol: "chevron.left", title: "Назад") { navigate(.home) }
+                    Spacer()
+                    PanelIcon(symbol: "xmark", title: "Закрыть", action: close)
+                }
+            }
+            if case .settings(let page) = route {
+                if #available(macOS 26, *) {
+                    HStack(spacing: 2) {
+                        ForEach(SettingsPage.allCases, id: \.self) { tab in
+                            Button { navigate(.settings(tab)) } label: {
+                                Image(systemName: tab.symbol)
+                                    .font(.system(size: 16, weight: .medium))
+                                    .foregroundStyle(tab == page ? Color.accentColor : Color.primary)
+                                    .frame(maxWidth: .infinity).frame(height: 32)
+                                    .background {
+                                        if tab == page {
+                                            Capsule().fill(.primary.opacity(0.10))
+                                        } else if hovered == tab {
+                                            Capsule().fill(.primary.opacity(0.05))
+                                        }
+                                    }.contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .onHover { inside in
+                                if inside { hovered = tab } else if hovered == tab { hovered = nil }
+                            }
+                            .accessibilityLabel(tab.rawValue).help(tab.rawValue)
+                            .accessibilityAddTraits(tab == page ? .isSelected : [])
+                        }
+                    }
+                    .padding(4).glassEffect(.regular, in: .capsule)
+                } else {
+                    Picker("Раздел настроек", selection: Binding(get: { page }, set: { navigate(.settings($0)) })) {
+                        ForEach(SettingsPage.allCases, id: \.self) { tab in
+                            Image(systemName: tab.symbol).accessibilityLabel(tab.rawValue).help(tab.rawValue).tag(tab)
+                        }
+                    }.pickerStyle(.segmented).labelsHidden().controlSize(.large)
+                }
+            }
+        }.padding(.horizontal, 20).padding(.vertical, 16).frame(width: 460)
+    }
+}
+
+private final class PanelLayout: NSView {
+    override var isFlipped: Bool { true }
+}
+
 final class MenuPanel: NSObject, NSPopoverDelegate, NSWindowDelegate {
     private let popover = NSPopover()
     private let controller = NSViewController()
+    private let layout = PanelLayout()
+    private var header: NSHostingView<PanelHeader>?
     private let scroll = NSScrollView()
+    private let defaults: UserDefaults
+    var lastPage: SettingsPage {
+        SettingsPage(rawValue: defaults.string(forKey: "lastSettingsPage") ?? "") ?? .general
+    }
+    var updateAvailable = false {
+        didSet { if showing && oldValue != updateAvailable && (route == .home || route == .about) { render() } }
+    }
+    var updatePreferenceChanged: (Bool) -> Void = { _ in }
     var contentView: NSScrollView { scroll }
     private var fallback: NSPanel?
     private weak var anchor: NSStatusBarButton?
@@ -467,12 +546,13 @@ final class MenuPanel: NSObject, NSPopoverDelegate, NSWindowDelegate {
 
     init(access: AccessStatus, retry: @escaping () -> Void, pause: @escaping () -> Void,
          checkUpdates: @escaping () -> Void,
-         openSettings: @escaping () -> Void = {
+         defaults: UserDefaults = .standard, openSettings: @escaping () -> Void = {
              if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
                  NSWorkspace.shared.open(url)
              }
          }) {
         self.access = access
+        self.defaults = defaults
         self.retry = retry
         self.pause = pause
         self.checkUpdates = checkUpdates
@@ -482,7 +562,9 @@ final class MenuPanel: NSObject, NSPopoverDelegate, NSWindowDelegate {
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.scrollerStyle = .overlay
-        controller.view = scroll
+        layout.addSubview(scroll)
+        scroll.autoresizingMask = [.width, .height]
+        controller.view = layout
         popover.delegate = self
         // Explicit dismissal lets sheets and the Accessibility settings stay open.
         popover.behavior = .applicationDefined
@@ -499,6 +581,7 @@ final class MenuPanel: NSObject, NSPopoverDelegate, NSWindowDelegate {
         anchor = button
         requested = false
         route = destination
+        if case .settings(let page) = destination { defaults.set(page.rawValue, forKey: "lastSettingsPage") }
         render()
         showing = true
         visibilityChanged(true)
@@ -508,12 +591,12 @@ final class MenuPanel: NSObject, NSPopoverDelegate, NSWindowDelegate {
            screen?.frame.contains(window.convertToScreen(button.convert(button.bounds, to: nil)).centerPoint) == true {
             popover.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
             popover.contentViewController = controller
-            popover.contentSize = scroll.frame.size
+            popover.contentSize = layout.frame.size
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         }
         if !popover.isShown {
             popover.contentViewController = nil
-            let panel = NSPanel(contentRect: scroll.frame, styleMask: [.titled, .closable, .fullSizeContentView],
+            let panel = NSPanel(contentRect: layout.frame, styleMask: [.titled, .closable, .fullSizeContentView],
                                 backing: .buffered, defer: false)
             panel.titlebarAppearsTransparent = true
             panel.titleVisibility = .hidden
@@ -560,7 +643,11 @@ final class MenuPanel: NSObject, NSPopoverDelegate, NSWindowDelegate {
         }
         guard event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command else { return false }
         switch event.charactersIgnoringModifiers {
-        case ",": navigate(.settings(.general))
+        case ",": navigate(.settings(lastPage))
+        case let digit? where digit.count == 1 && digit.first?.isNumber == true:
+            guard case .settings = route, let index = Int(digit),
+                  (1...SettingsPage.allCases.count).contains(index) else { return false }
+            navigate(.settings(SettingsPage.allCases[index - 1]))
         case "q": NSApp.terminate(nil)
         default: return false
         }
@@ -571,6 +658,7 @@ final class MenuPanel: NSObject, NSPopoverDelegate, NSWindowDelegate {
         guard destination != route else { return }
         requested = false
         route = destination
+        if case .settings(let page) = destination { defaults.set(page.rawValue, forKey: "lastSettingsPage") }
         render()
     }
 
@@ -587,7 +675,21 @@ final class MenuPanel: NSObject, NSPopoverDelegate, NSWindowDelegate {
     }
 
     private func render(phase: AccessStatus.Phase? = nil) {
-        let content = PanelContent(route: route, model: preferences, phase: phase ?? access.phase,
+        if route == .home {
+            header?.removeFromSuperview()
+            header = nil
+        } else {
+            let view = PanelHeader(route: route, navigate: { [weak self] in self?.navigate($0) },
+                                   close: { [weak self] in self?.close() })
+            if let header { header.rootView = view }
+            else {
+                let top = NSHostingView(rootView: view)
+                layout.addSubview(top)
+                header = top
+            }
+        }
+        let content = PanelContent(route: route, lastPage: lastPage, updateAvailable: updateAvailable,
+                                   updatePreferenceChanged: updatePreferenceChanged, model: preferences, phase: phase ?? access.phase,
                                    requested: requested, paused: paused, pause: pause, checkUpdates: checkUpdates,
                                    navigate: { [weak self] in self?.navigate($0) },
                                    request: { [weak self] in self?.requestAccess() },
@@ -598,17 +700,9 @@ final class MenuPanel: NSObject, NSPopoverDelegate, NSWindowDelegate {
         let host = NSHostingView(rootView: content)
         host.sizingOptions = [.intrinsicContentSize]
         host.setFrameSize(host.fittingSize)
-        let fade = showing && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        if fade { host.alphaValue = 0.65 }
         scroll.documentView = host
         fit()
         host.scroll(.zero)
-        if fade {
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.16
-                host.animator().alphaValue = 1
-            }
-        }
     }
 
     private func fit() {
@@ -616,17 +710,20 @@ final class MenuPanel: NSObject, NSPopoverDelegate, NSWindowDelegate {
         let height = ceil(host.fittingSize.height)
         guard height > 0 else { return }
         host.setFrameSize(NSSize(width: 460, height: height))
-        let size = NSSize(width: 460, height: min(maxHeight, height))
-        guard size != scroll.frame.size else { return }
+        let top = ceil(header?.fittingSize.height ?? 0)
+        let size = NSSize(width: 460, height: min(maxHeight, height + top))
+        let changed = size != layout.frame.size
+        layout.setFrameSize(size)
+        header?.frame = NSRect(x: 0, y: 0, width: 460, height: top)
+        scroll.frame = NSRect(x: 0, y: top, width: 460, height: max(0, size.height - top))
+        guard changed else { return }
         if popover.isShown {
             popover.contentSize = size
         } else if let window = fallback {
             var frame = window.frame
             frame.origin.y += frame.height - size.height
             frame.size = size
-            window.setFrame(frame, display: true, animate: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
-        } else {
-            scroll.setFrameSize(size)
+            window.setFrame(frame, display: true)
         }
     }
 
@@ -659,6 +756,10 @@ private extension NSRect {
 
 private struct PanelContent: View {
     let route: PanelRoute
+    let lastPage: SettingsPage
+    let updateAvailable: Bool
+    let updatePreferenceChanged: (Bool) -> Void
+    @AppStorage("showUpdateBadge") private var showUpdateBadge = false
     @ObservedObject var model: Preferences
     let phase: AccessStatus.Phase
     let requested: Bool
@@ -672,18 +773,6 @@ private struct PanelContent: View {
 
     var body: some View {
         VStack(spacing: 16) {
-            if route != .home {
-                ZStack {
-                    Text(route.title).font(.headline)
-                    HStack {
-                        Button { navigate(.home) } label: { Image(systemName: "chevron.left") }
-                            .linotypeButton().accessibilityLabel("Назад")
-                        Spacer()
-                        Button(action: close) { Image(systemName: "xmark") }
-                            .linotypeButton().accessibilityLabel("Закрыть")
-                    }
-                }.padding(.horizontal, 20).padding(.top, 16)
-            }
             switch route {
             case .home: home
             case .welcome:
@@ -695,15 +784,14 @@ private struct PanelContent: View {
                     let info = Bundle.main.infoDictionary
                     let version = info?["CFBundleShortVersionString"] as? String ?? "—"
                     Text("Версия \(version)").foregroundStyle(.secondary)
-                    Button("Проверить обновления…", action: checkUpdates).linotypeButton()
+                    Button(updateAvailable ? "Доступно обновление…" : "Проверить обновления…", action: checkUpdates).linotypeButton()
+                    Toggle("Показывать точку при наличии обновления", isOn: $showUpdateBadge)
+                        .toggleStyle(.switch).padding(.top, 8)
+                        .onChange(of: showUpdateBadge) { updatePreferenceChanged($0) }
+                    Text("Проверять GitHub раз в день без автоматической установки.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }.padding(.bottom, 28)
             case .settings(let page):
-                Picker("Раздел настроек", selection: Binding(get: { page }, set: { navigate(.settings($0)) })) {
-                    ForEach(SettingsPage.allCases, id: \.self) { tab in
-                        Image(systemName: tab.symbol).accessibilityLabel(tab.rawValue).help(tab.rawValue).tag(tab)
-                    }
-                }
-                .pickerStyle(.segmented).labelsHidden().controlSize(.large).padding(.horizontal, 20)
                 SettingsContent(model: model, page: page)
             }
         }
@@ -725,8 +813,7 @@ private struct PanelContent: View {
                             model.store.autoSwitchEnabled ? "Работает" : "Выключено").foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button(action: close) { Image(systemName: "xmark") }
-                    .linotypeButton().help("Закрыть").accessibilityLabel("Закрыть")
+                PanelIcon(symbol: "xmark", title: "Закрыть", action: close)
             }
             VStack(spacing: 12) {
                 HStack {
@@ -753,7 +840,7 @@ private struct PanelContent: View {
                 }.padding(14).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
             }.buttonStyle(.plain)
             VStack(spacing: 0) {
-                link("Настройки", "gearshape", .settings(.general))
+                link("Настройки", "gearshape", .settings(lastPage))
                 Divider()
                 link(phase == .ready ? "Добро пожаловать" : "Настроить доступ", "hand.wave", .welcome)
                 Divider()
@@ -773,6 +860,10 @@ private struct PanelContent: View {
             HStack(spacing: 10) {
                 Image(systemName: symbol).frame(width: 20).foregroundStyle(.secondary)
                 Text(title)
+                if destination == .about && updateAvailable {
+                    Circle().fill(Color.accentColor).frame(width: 7, height: 7)
+                        .accessibilityLabel("Доступно обновление")
+                }
                 Spacer()
                 Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.secondary)
             }.frame(height: 36).contentShape(Rectangle())
