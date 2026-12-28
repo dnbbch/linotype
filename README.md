@@ -6,7 +6,7 @@
 
 **Автоматическое переключение русской и английской раскладок на Mac**
 
-[![Скачать Linotype для macOS](https://img.shields.io/badge/Скачать_DMG-2.2.0-414675?style=for-the-badge)](https://github.com/dnbbch/linotype/releases/download/v2.2.0/Linotype-2.2.0.dmg)
+[![Скачать Linotype для macOS](https://img.shields.io/badge/Скачать_DMG-2.2.1-414675?style=for-the-badge)](https://github.com/dnbbch/linotype/releases/download/v2.2.1/Linotype-2.2.1.dmg)
 
 macOS 13+ · Apple Silicon и Intel
 
@@ -16,9 +16,11 @@ macOS 13+ · Apple Silicon и Intel
 
 ## Установка
 
-1. [Скачайте DMG](https://github.com/dnbbch/linotype/releases/download/v2.2.0/Linotype-2.2.0.dmg), откройте его и перетащите Linotype в «Программы».
+1. [Скачайте DMG](https://github.com/dnbbch/linotype/releases/download/v2.2.1/Linotype-2.2.1.dmg), откройте его и перетащите Linotype в «Программы».
 2. Извлеките образ и запустите Linotype из «Программ».
 3. В приветственном окне нажмите «Открыть настройки» и включите Linotype в разделе «Универсальный доступ». Если приложения нет в списке, нажмите «+» и выберите Linotype в «Программах». Когда macOS подтвердит доступ, появится кнопка «Начать печатать».
+
+**При переходе на 2.2.1** macOS может повторно запросить универсальный доступ. С этой версии Linotype использует постоянный сертификат, чтобы сохранять разрешение при последующих обновлениях.
 
 Если после обновления переключатель уже включён, а Linotype по-прежнему ждёт разрешения, удалите старую запись Linotype из списка кнопкой «−». Добавьте установленную копию через «+» и снова включите доступ.
 
