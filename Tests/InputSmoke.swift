@@ -395,6 +395,17 @@ final class LayoutSwitcher {
         tap.handleMouseDown()
         wait(1.1)
         precondition(hint == nil && writes == 2)
+        settings.showReviewHint = false
+        tap.review.typed()
+        let deadline = Date().addingTimeInterval(4)
+        while !tap.review.hasSuggestion && Date() < deadline { wait(0.025) }
+        precondition(hint == nil && tap.applyReview())
+        wait(0.1)
+        precondition(hint == nil && text == "ёлка…" && tap.applyReview())
+        wait(0.1)
+        precondition(hint == nil && text == "елка...")
+        settings.showReviewHint = true
+        let writesBeforeCopy = writes
         let example = #"И так, сейчас я буду тестировать новую версию "Linotype", больше всего интересен новый режим  - который корректирует текст после  паузы ,"#
         var copied: String?
         tap.review.read = { [weak tap] in tap?.review.bufferedTarget() }
@@ -406,7 +417,7 @@ final class LayoutSwitcher {
         precondition(tap.applyReview())
         wait(0.1)
         precondition(copied?.contains("«Linotype»") == true && copied?.hasSuffix("режим — который корректирует текст после паузы,") == true)
-        precondition(layout.buffer == example && writes == 2)
+        precondition(layout.buffer == example && writes == writesBeforeCopy)
         tap.handleMouseDown()
         precondition(tap.reviewText.isEmpty)
         check("ghbdет ", .en, "привет ") // remaining keys arrive in Russian after early correction
@@ -452,11 +463,26 @@ final class LayoutSwitcher {
         let suite = "LinotypePanelTests." + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
+        precondition(PanelMotion.animation(reduceMotion: true) == nil)
+        precondition(PanelMotion.animation(reduceMotion: false) != nil)
         let controller = MenuPanel(access: access, retry: {}, pause: {}, checkUpdates: {}, defaults: defaults, openSettings: {})
         let content = controller.contentView
         let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         status.button?.image = NSImage(systemSymbolName: "keyboard", accessibilityDescription: nil)
         wait(0.1)
+        // A fresh launch normally opens Home, with the header hidden.
+        controller.show(.home, under: status.button)
+        wait(0.35)
+        controller.navigate(.settings(.general))
+        wait(0.35)
+        let firstSettingsFrame = content.frame
+        let header = content.superview!.subviews.first { $0 !== content }!
+        precondition(header.frame.height == ceil(header.fittingSize.height))
+        precondition(firstSettingsFrame.minY == header.frame.maxY)
+        controller.navigate(.settings(.switching))
+        wait(0.25)
+        precondition(content.frame.minY == firstSettingsFrame.minY && content.frame.height == content.documentView!.frame.height)
+        print("First settings header and content", header.frame, firstSettingsFrame)
         controller.show(.welcome, under: status.button)
         wait(0.35)
         let initialSize = content.frame.size
@@ -486,10 +512,11 @@ final class LayoutSwitcher {
         }
         precondition(panelKey(53, "\u{1B}") && controller.route == .home)
         precondition(!panelKey(43, ","))
-        precondition(panelKey(43, ",", .command) && controller.route == .settings(.general))
+        precondition(panelKey(43, ",", .command) && controller.route == .settings(.switching))
         controller.navigate(.welcome)
         wait(0.35)
         precondition(grantedHeight > content.documentView!.frame.height)
+        let welcomeFrame = content.frame
         access.phase = .missing
         wait(0.35)
         precondition(content.frame.size == initialSize)
@@ -506,10 +533,17 @@ final class LayoutSwitcher {
             precondition(content.documentView!.frame.width == 460 && content.frame.height <= 680)
             print("Panel", destination.title, content.frame.size, content.documentView!.fittingSize)
         }
+        let body = content.documentView
+        let settingsTop = content.frame.minY
         for (index, page) in SettingsPage.allCases.enumerated() {
+            NSApp.appearance = NSAppearance(named: index.isMultiple(of: 2) ? .aqua : .darkAqua)
             precondition(panelKey(18, String(index + 1), .command))
             precondition(controller.route == .settings(page))
+            wait(0.05)
+            precondition(content.documentView === body && content.window === originalWindow)
+            precondition(content.frame.minY == settingsTop && content.contentView.bounds.minY == 0)
         }
+        NSApp.appearance = nil
         precondition(!panelKey(22, "6", .command))
         controller.back()
         precondition(!panelKey(18, "1", .command))
@@ -517,6 +551,7 @@ final class LayoutSwitcher {
         precondition(panelKey(20, "3", .command))
         wait(0.25)
         precondition(controller.route == .settings(.text))
+        let settingsFrame = content.frame
         func waitForControls(_ ready: () -> Bool) {
             let deadline = Date().addingTimeInterval(2)
             while !ready() && Date() < deadline {
@@ -533,9 +568,50 @@ final class LayoutSwitcher {
             toggle.selectedSegment = mode
             precondition(toggle.sendAction(toggle.action, to: toggle.target))
             content.layoutSubtreeIfNeeded()
-            waitForControls { descendants(content).filter { $0 is NSSwitch }.count == 5 + mode }
+            waitForControls { descendants(content).filter { $0 is NSSwitch }.count == 5 + 2 * mode }
             precondition(settings.typographyMode == (mode == 1 ? .afterPause : .live))
         }
+        let update = controller.update
+        var replies = [String]()
+        update.display(.available("2.5.0"), accept: { replies.append("download") },
+                       decline: { replies.append("later") })
+        controller.navigate(.update)
+        wait(0.2)
+        precondition(content.window === originalWindow && update.pending && !update.canAbortInstallation)
+        controller.back()
+        precondition(update.pending)
+        update.confirm()
+        update.confirm()
+        precondition(replies == ["download"] && update.phase == .downloading)
+        update.display(.downloading, decline: { replies.append("cancel") })
+        update.cancel()
+        update.cancel()
+        precondition(!update.pending && replies == ["download", "cancel"])
+        update.display(.ready, accept: { replies.append("install") }, decline: { replies.append("onQuit") })
+        update.cancel()
+        precondition(replies.last == "onQuit")
+        update.display(.failed("Ошибка сети"))
+        precondition(!update.pending && !update.canConfirm)
+        controller.navigate(.update)
+        wait(0.1)
+        let failureHeight = content.frame.height
+        update.display(.ready, abortInstallation: { replies.append("abort") })
+        wait(0.1)
+        precondition(content.frame.height == content.documentView!.frame.height && content.frame.height != failureHeight)
+        update.cancel(abortingInstallation: true)
+        precondition(replies.last == "abort")
+        let testHint = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 20, height: 20),
+                           styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        let visibility = HintVisibility()
+        visibility.set(true, on: testHint)
+        wait(0.2)
+        visibility.set(false, on: testHint)
+        wait(0.05)
+        visibility.set(true, on: testHint)
+        wait(0.3)
+        precondition(testHint.isVisible && testHint.alphaValue == 1)
+        visibility.set(false, on: testHint, immediate: true)
+        print("Update panel, interrupted hint fade and single-use replies passed")
         let prefs = controller.preferences
         let excluded = settings.excludedBundleIDs
         prefs.exclude("org.example.TestEditor", enabled: true)
@@ -544,7 +620,17 @@ final class LayoutSwitcher {
         precondition(settings.excludedBundleIDs == excluded)
         controller.close()
         waitForControls { !controller.isVisible }
-        precondition(!controller.isVisible)
+        // Opening a different screen must use the destination's geometry even on the first frame.
+        for (destination, expectedFrame) in [(PanelRoute.welcome, welcomeFrame), (.settings(.text), settingsFrame)] {
+            controller.show(destination, under: status.button)
+            precondition(content.frame == expectedFrame && content.documentView === body)
+            let firstSize = content.window!.frame.size
+            wait(0.35)
+            precondition(content.window?.frame.size == firstSize && content.frame == expectedFrame)
+            controller.close()
+            waitForControls { !controller.isVisible }
+        }
+        print("Reduced motion policy, rapid tabs and first-frame geometry on reopen passed")
         NSStatusBar.system.removeStatusItem(status)
         controller.show(.home, under: nil)
         wait(0.25)
