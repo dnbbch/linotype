@@ -14,7 +14,7 @@ res="$dd/Build/Products/Release/linotype.app/Contents/Resources"
 cp -R "$res/LinotypeModel.mlmodelc" "$res/vocab.json" "$res/lexicon.tsv" "$res/yo_dict.json" "$out/"
 model=$(find "$dd/Build/Intermediates.noindex" -name LinotypeModel.swift -print -quit)
 swiftc -parse-as-library -D INPUT_TESTS Tests/InputSmoke.swift Tests/ReviewFieldTests.swift \
-    linotype/App/{LinotypeApp,ClipboardSnapshot,ParagraphReview,SettingsWindowController,OnboardingWindowController}.swift \
+    linotype/App/{LinotypeApp,UpdatePanel,ClipboardSnapshot,ParagraphReview,SettingsWindowController,OnboardingWindowController}.swift \
     linotype/Core/{EventTap,DiagnosticLog,Personalization,Settings,Classifier,TextBuffer,Typography,ParagraphFormatter,Yoficator,PlainPaste}.swift \
     "$model" -o "$out/InputSmoke"
 "$out/InputSmoke" "${2:-}"

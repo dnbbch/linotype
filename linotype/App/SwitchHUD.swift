@@ -10,13 +10,12 @@ final class SwitchHUD {
     private var panel: NSPanel?
     private var label: NSTextField?
     private var hideWorkItem: DispatchWorkItem?
-    private var visible = false
+    private let visibility = HintVisibility()
     var suppressed = false
 
     func dismiss() {
         hideWorkItem?.cancel()
-        panel?.orderOut(nil)
-        visible = false
+        if let panel { visibility.set(false, on: panel, immediate: true) }
     }
 
     func show(_ text: String) {
@@ -36,29 +35,12 @@ final class SwitchHUD {
         hideWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.9, execute: item)
 
-        // Already on screen: just extend, don't re-animate (no flicker).
-        if visible { return }
-        visible = true
         panel.setFrame(menuHintFrame(size: panel.frame.size, item: statusItem), display: false)
-        panel.alphaValue = 0
-        panel.orderFrontRegardless()
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.14
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            panel.animator().alphaValue = 1
-        }
+        visibility.set(true, on: panel)
     }
 
     private func fadeOut() {
-        guard let panel else { return }
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.45
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
-            panel.animator().alphaValue = 0
-        } completionHandler: { [weak self] in
-            self?.panel?.orderOut(nil)
-            self?.visible = false
-        }
+        if let panel { visibility.set(false, on: panel) }
     }
 
     private func makePanel() -> NSPanel {

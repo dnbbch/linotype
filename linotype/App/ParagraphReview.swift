@@ -105,10 +105,12 @@ final class ParagraphReview {
     private func offer(_ next: Action) {
         guard !suppressed else { return }
         action = next
-        let title = next.target.copyOnly ? "Скопировать исправленный фрагмент" :
-            (next.undo ? "Отменить правки" : "Исправить типографику")
-        DiagnosticLog.log("REVIEW hint=\(next.target.copyOnly ? "copy" : next.undo ? "undo" : "apply")")
-        display(title)
+        if SettingsStore.shared.showReviewHint {
+            let title = next.target.copyOnly ? "Скопировать исправленный фрагмент" :
+                (next.undo ? "Отменить правки" : "Исправить типографику")
+            DiagnosticLog.log("REVIEW hint=\(next.target.copyOnly ? "copy" : next.undo ? "undo" : "apply")")
+            display(title)
+        }
         let expiry = DispatchWorkItem { [weak self] in self?.cancel() }
         timer = expiry
         DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: expiry)
@@ -186,17 +188,47 @@ private struct HintBubble: View {
     }
 }
 
+/// A new presentation invalidates any pending orderOut from an earlier fade.
+final class HintVisibility {
+    private var generation = 0
+    private var shown = false
+
+    func set(_ visible: Bool, on panel: NSPanel, immediate: Bool = false) {
+        guard visible != shown || immediate else { return }
+        shown = visible
+        generation += 1
+        let token = generation
+        if visible && !panel.isVisible {
+            panel.animationBehavior = .none
+            panel.alphaValue = 0
+            panel.orderFrontRegardless()
+        }
+        let opacity: CGFloat = visible ? 1 : 0
+        if immediate || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            panel.alphaValue = opacity
+            if !visible { panel.orderOut(nil) }
+            return
+        }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = visible ? 0.16 : 0.20
+            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            panel.animator().alphaValue = opacity
+        } completionHandler: { [weak self, weak panel] in
+            if !visible && self?.generation == token { panel?.orderOut(nil) }
+        }
+    }
+}
+
 private final class ReviewHint {
     private var panel: NSPanel?
 
+    private let visibility = HintVisibility()
+
     func show(_ title: String?, under item: NSStatusItem?) {
         guard let title else {
-            guard let old = panel else { return }
-            panel = nil
-            fade(old, to: 0, duration: 0.20) { old.orderOut(nil) }
+            if let panel { visibility.set(false, on: panel) }
             return
         }
-        panel?.orderOut(nil)
         let anchor = item?.button.flatMap { button -> CGFloat? in
             guard let window = button.window, window.isVisible,
                   !button.isHiddenOrHasHiddenAncestor, !button.visibleRect.isEmpty else { return nil }
@@ -217,7 +249,7 @@ private final class ReviewHint {
             .background { surface })
         bubble.sizingOptions = []
         bubble.frame = NSRect(origin: .zero, size: size)
-        let window = NSPanel(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel],
+        let window = panel ?? NSPanel(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel],
                              backing: .buffered, defer: false)
         window.level = .popUpMenu
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
@@ -226,27 +258,9 @@ private final class ReviewHint {
         window.backgroundColor = .clear
         window.hasShadow = true
         window.contentView = bubble
-        window.animationBehavior = .none
-        window.alphaValue = 0
-        window.orderFrontRegardless()
+        window.setFrame(rect, display: true)
         panel = window
-        fade(window, to: 1, duration: 0.16)
-    }
-
-    private func fade(_ window: NSPanel, to opacity: CGFloat, duration: TimeInterval,
-                      completion: @escaping () -> Void = {}) {
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            window.alphaValue = opacity
-            completion()
-            return
-        }
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = duration
-            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            window.animator().alphaValue = opacity
-        } completionHandler: {
-            completion()
-        }
+        visibility.set(true, on: window)
     }
 }
 

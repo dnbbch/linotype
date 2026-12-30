@@ -32,7 +32,7 @@ struct WelcomeScreen: View {
                 .frame(width: 84, height: 84)
                 .padding(-8)
                 .scaleEffect(pressingIcon && !reduceMotion ? 0.97 : 1)
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: pressingIcon)
+                .animation(PanelMotion.animation(reduceMotion: reduceMotion), value: pressingIcon)
                 .gesture(DragGesture(minimumDistance: 0).updating($pressingIcon) { _, pressed, _ in
                     pressed = true
                 })
@@ -46,6 +46,16 @@ struct WelcomeScreen: View {
                     Text("привет").fontWeight(.semibold)
                 }.font(.title3)
             }
+            accessContent
+        }
+        .padding(.horizontal, 32)
+        .padding(.bottom, 28)
+        .frame(width: PanelMetrics.width, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var accessContent: some View {
+        VStack(alignment: .leading, spacing: 20) {
             if trusted {
                 if requested {
                     Label("Доступ предоставлен", systemImage: "checkmark.circle.fill")
@@ -98,10 +108,6 @@ struct WelcomeScreen: View {
                 if !trusted { Button("Позже", action: close).linotypeButton() }
             }
         }
-        .padding(.horizontal, 32)
-        .padding(.bottom, 28)
-        .frame(width: 460, alignment: .leading)
-        .fixedSize(horizontal: false, vertical: true)
     }
 
     private var primaryButton: some View {

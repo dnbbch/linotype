@@ -4,6 +4,20 @@ import SwiftUI
 import Charts
 import ServiceManagement
 
+enum PanelMetrics {
+    static let width: CGFloat = 460
+    static let maximumHeight: CGFloat = 680
+}
+
+enum PanelMotion {
+    static func animation(reduceMotion: Bool) -> Animation? {
+        guard !reduceMotion else { return nil }
+        if #available(macOS 14, *) { return .snappy(duration: 0.18, extraBounce: 0) }
+        return .easeOut(duration: 0.18)
+    }
+
+}
+
 extension View {
     @ViewBuilder func linotypeButton(primary: Bool = false) -> some View {
         if #available(macOS 26, *) {
@@ -57,11 +71,6 @@ final class Preferences: ObservableObject {
     }
 }
 
-private struct ContentHeight: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
-}
-
 struct ExcludedApplication: Identifiable {
     let id: String
     let url: URL?
@@ -106,7 +115,6 @@ private struct SettingsContent: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, margin)
         .padding(.bottom, margin)
-        .id(page)
     }
 
     private func block<Content: View>(_ title: String? = nil, @ViewBuilder content: () -> Content) -> some View {
@@ -220,8 +228,11 @@ private struct SettingsContent: View {
                         .pickerStyle(.segmented)
                         .fixedSize()
                     }
+                    if paused {
+                        settingToggle("Показывать подсказку «Исправить типографику»", isOn: model.binding(\.showReviewHint))
+                    }
                 }
-                Text(paused ? "По подсказке ⌘⌥T применит или отменит правки. Если поле недоступно, сочетание скопирует исправленный фрагмент." : "Правила срабатывают при вводе. Для проверки абзаца выберите «После паузы».")
+                Text(paused ? "После паузы ⌘⌥T применит или отменит правки. Если поле недоступно, сочетание скопирует исправленный фрагмент." : "Правила срабатывают при вводе. Для проверки абзаца выберите «После паузы».")
                     .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             block("Правила") {
@@ -416,16 +427,44 @@ private extension SettingsStore {
     }
 }
 
-enum PanelRoute: Equatable {
-    case home, settings(SettingsPage), welcome, about
+enum PanelRoute: Equatable, Sendable {
+    case home, settings(SettingsPage), welcome, about, update
 
     var title: String {
         switch self {
         case .home: return "Linotype"
         case .settings(let page): return page.rawValue
         case .welcome: return "Знакомство"
+        case .update: return "Обновление"
         case .about: return "О Linotype"
         }
+    }
+}
+
+private struct PanelMeasurement: Equatable, Sendable {
+    let route: PanelRoute
+    let height: CGFloat
+}
+
+private final class PanelNavigation: ObservableObject {
+    @Published private(set) var route: PanelRoute = .home
+    @Published var requested = false
+    @Published var paused = false
+    @Published var updateAvailable = false
+
+    private let defaults: UserDefaults
+    init(defaults: UserDefaults) { self.defaults = defaults }
+
+    var lastPage: SettingsPage {
+        SettingsPage(rawValue: defaults.string(forKey: "lastSettingsPage") ?? "") ?? .general
+    }
+
+    func select(_ destination: PanelRoute) {
+        if requested { requested = false }
+        if case .settings(let page) = destination, page != lastPage {
+            defaults.set(page.rawValue, forKey: "lastSettingsPage")
+        }
+        route = destination
     }
 }
 
@@ -450,15 +489,17 @@ private struct PanelIcon: View {
 }
 
 private struct PanelHeader: View {
-    let route: PanelRoute
+    @ObservedObject var navigation: PanelNavigation
+    private var route: PanelRoute { navigation.route }
     let navigate: (PanelRoute) -> Void
     let close: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovered: SettingsPage?
 
     var body: some View {
         VStack(spacing: 14) {
             ZStack {
-                Text(route.title).font(.headline)
+                Text(route.title).font(.headline).fixedSize()
                 HStack {
                     PanelIcon(symbol: "chevron.left", title: "Назад") { navigate(.home) }
                     Spacer()
@@ -475,12 +516,10 @@ private struct PanelHeader: View {
                                     .foregroundStyle(tab == page ? Color.accentColor : Color.primary)
                                     .frame(maxWidth: .infinity).frame(height: 32)
                                     .background {
-                                        if tab == page {
-                                            Capsule().fill(.primary.opacity(0.10))
-                                        } else if hovered == tab {
-                                            Capsule().fill(.primary.opacity(0.05))
-                                        }
-                                    }.contentShape(Capsule())
+                                        Capsule().fill(.primary.opacity(tab == page ? 0.10 : hovered == tab ? 0.05 : 0))
+                                    }
+                                    .animation(PanelMotion.animation(reduceMotion: reduceMotion), value: tab == page)
+                                    .contentShape(Capsule())
                             }
                             .buttonStyle(.plain)
                             .onHover { inside in
@@ -499,7 +538,7 @@ private struct PanelHeader: View {
                     }.pickerStyle(.segmented).labelsHidden().controlSize(.large)
                 }
             }
-        }.padding(.horizontal, 20).padding(.vertical, 16).frame(width: 460)
+        }.padding(20).frame(width: PanelMetrics.width)
     }
 }
 
@@ -510,15 +549,16 @@ private final class PanelLayout: NSView {
 final class MenuPanel: NSObject, NSPopoverDelegate, NSWindowDelegate {
     private let popover = NSPopover()
     private let controller = NSViewController()
-    private let layout = PanelLayout()
+    private let viewport = PanelLayout()
     private var header: NSHostingView<PanelHeader>?
+    private var bodyHost: NSHostingView<PanelContent>?
     private let scroll = NSScrollView()
-    private let defaults: UserDefaults
-    var lastPage: SettingsPage {
-        SettingsPage(rawValue: defaults.string(forKey: "lastSettingsPage") ?? "") ?? .general
-    }
-    var updateAvailable = false {
-        didSet { if showing && oldValue != updateAvailable && (route == .home || route == .about) { render() } }
+    private let navigation: PanelNavigation
+    var route: PanelRoute { navigation.route }
+    var lastPage: SettingsPage { navigation.lastPage }
+    var updateAvailable: Bool {
+        get { navigation.updateAvailable }
+        set { if newValue != navigation.updateAvailable { navigation.updateAvailable = newValue } }
     }
     var updatePreferenceChanged: (Bool) -> Void = { _ in }
     var contentView: NSScrollView { scroll }
@@ -526,22 +566,21 @@ final class MenuPanel: NSObject, NSPopoverDelegate, NSWindowDelegate {
     private weak var anchor: NSStatusBarButton?
     private var localMonitor: Any?
     private var outsideMonitor: Any?
-    private var maxHeight: CGFloat = 680
+    private var maxHeight = PanelMetrics.maximumHeight
     private let access: AccessStatus
     private let retry: () -> Void
     private let pause: () -> Void
     private let checkUpdates: () -> Void
     private let openSettings: () -> Void
-    private var requested = false
-    private var permissionChange: AnyCancellable?
     private var showing = false
     let preferences = Preferences()
+    let update = UpdatePanel()
     var visibilityChanged: (Bool) -> Void = { _ in }
-    private(set) var route: PanelRoute = .home
     var isVisible: Bool { showing }
     var isAnchored: Bool { popover.isShown }
-    var paused = false {
-        didSet { if showing && paused != oldValue { render() } }
+    var paused: Bool {
+        get { navigation.paused }
+        set { if newValue != navigation.paused { navigation.paused = newValue } }
     }
 
     init(access: AccessStatus, retry: @escaping () -> Void, pause: @escaping () -> Void,
@@ -552,7 +591,7 @@ final class MenuPanel: NSObject, NSPopoverDelegate, NSWindowDelegate {
              }
          }) {
         self.access = access
-        self.defaults = defaults
+        navigation = PanelNavigation(defaults: defaults)
         self.retry = retry
         self.pause = pause
         self.checkUpdates = checkUpdates
@@ -562,27 +601,30 @@ final class MenuPanel: NSObject, NSPopoverDelegate, NSWindowDelegate {
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.scrollerStyle = .overlay
-        layout.addSubview(scroll)
-        scroll.autoresizingMask = [.width, .height]
-        controller.view = layout
+        viewport.addSubview(scroll)
+        controller.view = viewport
         popover.delegate = self
         // Explicit dismissal lets sheets and the Accessibility settings stay open.
         popover.behavior = .applicationDefined
-        permissionChange = access.$phase.removeDuplicates().sink { [weak self] phase in
-            guard let self, self.showing else { return }
-            if self.route == .welcome || self.route == .home { self.render(phase: phase) }
-        }
     }
 
     func show(_ destination: PanelRoute, under button: NSStatusBarButton?) {
         guard !showing else { navigate(destination); return }
         let screen = button?.window?.screen ?? NSScreen.main
-        maxHeight = min(680, (screen?.visibleFrame.height ?? 720) - 36)
+        maxHeight = min(PanelMetrics.maximumHeight, (screen?.visibleFrame.height ?? 720) - 36)
         anchor = button
-        requested = false
-        route = destination
-        if case .settings(let page) = destination { defaults.set(page.rawValue, forKey: "lastSettingsPage") }
-        render()
+        // Resolve both SwiftUI layouts before AppKit places the popover under its anchor.
+        var opening = Transaction()
+        opening.disablesAnimations = true
+        withTransaction(opening) {
+            navigation.select(destination)
+            if bodyHost == nil { installContent() }
+            header?.isHidden = destination == .home
+            header?.layoutSubtreeIfNeeded()
+            bodyHost?.layoutSubtreeIfNeeded()
+            fit()
+            bodyHost?.scroll(.zero)
+        }
         showing = true
         visibilityChanged(true)
         NSApp.activate(ignoringOtherApps: true)
@@ -590,13 +632,14 @@ final class MenuPanel: NSObject, NSPopoverDelegate, NSWindowDelegate {
            !button.isHiddenOrHasHiddenAncestor, !button.visibleRect.isEmpty,
            screen?.frame.contains(window.convertToScreen(button.convert(button.bounds, to: nil)).centerPoint) == true {
             popover.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            let target = viewport.frame.size
             popover.contentViewController = controller
-            popover.contentSize = layout.frame.size
+            popover.contentSize = target
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         }
         if !popover.isShown {
             popover.contentViewController = nil
-            let panel = NSPanel(contentRect: layout.frame, styleMask: [.titled, .closable, .fullSizeContentView],
+            let panel = NSPanel(contentRect: viewport.frame, styleMask: [.titled, .closable, .fullSizeContentView],
                                 backing: .buffered, defer: false)
             panel.titlebarAppearsTransparent = true
             panel.titleVisibility = .hidden
@@ -620,7 +663,7 @@ final class MenuPanel: NSObject, NSPopoverDelegate, NSWindowDelegate {
         let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
         outsideMonitor = NSEvent.addGlobalMonitorForEvents(matching: clicks) { [weak self] _ in
             guard let self, self.scroll.window?.attachedSheet == nil else { return }
-            if self.route == .welcome && self.requested && self.access.phase != .ready &&
+            if self.route == .welcome && self.navigation.requested && self.access.phase != .ready &&
                 NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.systempreferences" { return }
             self.close()
         }
@@ -656,10 +699,12 @@ final class MenuPanel: NSObject, NSPopoverDelegate, NSWindowDelegate {
 
     func navigate(_ destination: PanelRoute) {
         guard destination != route else { return }
-        requested = false
-        route = destination
-        if case .settings(let page) = destination { defaults.set(page.rawValue, forKey: "lastSettingsPage") }
-        render()
+        navigation.select(destination)
+        header?.isHidden = destination == .home
+        // The two hosts update independently. Resolve the visible header before
+        // the document reports its height, especially when leaving Home.
+        if destination != .home { header?.layoutSubtreeIfNeeded() }
+        bodyHost?.scroll(.zero)
     }
 
     func back() {
@@ -669,61 +714,53 @@ final class MenuPanel: NSObject, NSPopoverDelegate, NSWindowDelegate {
     func requestAccess() {
         retry()
         guard access.phase == .missing else { return }
-        requested = true
-        render()
+        navigation.requested = true
         openSettings()
     }
 
-    private func render(phase: AccessStatus.Phase? = nil) {
-        if route == .home {
-            header?.removeFromSuperview()
-            header = nil
-        } else {
-            let view = PanelHeader(route: route, navigate: { [weak self] in self?.navigate($0) },
-                                   close: { [weak self] in self?.close() })
-            if let header { header.rootView = view }
-            else {
-                let top = NSHostingView(rootView: view)
-                layout.addSubview(top)
-                header = top
-            }
-        }
-        let content = PanelContent(route: route, lastPage: lastPage, updateAvailable: updateAvailable,
-                                   updatePreferenceChanged: updatePreferenceChanged, model: preferences, phase: phase ?? access.phase,
-                                   requested: requested, paused: paused, pause: pause, checkUpdates: checkUpdates,
-                                   navigate: { [weak self] in self?.navigate($0) },
-                                   request: { [weak self] in self?.requestAccess() },
-                                   close: { [weak self] in self?.close() },
-                                   resize: { [weak self] in
-            DispatchQueue.main.async { [weak self] in self?.fit() }
-        })
+    private func installContent() {
+        let navigate: (PanelRoute) -> Void = { [weak self] in self?.navigate($0) }
+        let close: () -> Void = { [weak self] in self?.close() }
+        let top = NSHostingView(rootView: PanelHeader(navigation: navigation, navigate: navigate, close: close))
+        viewport.addSubview(top)
+        header = top
+        let content = PanelContent(navigation: navigation, update: update, access: access,
+                                   updatePreferenceChanged: { [weak self] in self?.updatePreferenceChanged($0) },
+                                   model: preferences, pause: pause, checkUpdates: checkUpdates, navigate: navigate,
+                                   request: { [weak self] in self?.requestAccess() }, close: close,
+                                   resize: { [weak self] in self?.fit($0) })
         let host = NSHostingView(rootView: content)
         host.sizingOptions = [.intrinsicContentSize]
-        host.setFrameSize(host.fittingSize)
+        bodyHost = host
         scroll.documentView = host
-        fit()
-        host.scroll(.zero)
     }
 
-    private func fit() {
-        guard let host = scroll.documentView else { return }
-        let height = ceil(host.fittingSize.height)
+    private func fit(_ measurement: PanelMeasurement? = nil) {
+        guard let host = bodyHost else { return }
+        if let measurement {
+            guard showing, route == measurement.route else { return }
+        }
+        let height = ceil(measurement?.height ?? host.fittingSize.height)
         guard height > 0 else { return }
-        host.setFrameSize(NSSize(width: 460, height: height))
-        let top = ceil(header?.fittingSize.height ?? 0)
-        let size = NSSize(width: 460, height: min(maxHeight, height + top))
-        let changed = size != layout.frame.size
-        layout.setFrameSize(size)
-        header?.frame = NSRect(x: 0, y: 0, width: 460, height: top)
-        scroll.frame = NSRect(x: 0, y: top, width: 460, height: max(0, size.height - top))
-        guard changed else { return }
+        let documentSize = NSSize(width: PanelMetrics.width, height: height)
+        if host.frame.size != documentSize { host.setFrameSize(documentSize) }
+        let top = route == .home ? 0 : ceil(header?.fittingSize.height ?? 0)
+        let size = NSSize(width: PanelMetrics.width, height: min(maxHeight, height + top))
+        header?.frame = NSRect(x: 0, y: 0, width: PanelMetrics.width, height: top)
+        scroll.frame = NSRect(x: 0, y: top, width: PanelMetrics.width, height: max(0, size.height - top))
+        // While visible, AppKit owns the content view frame and animates the resize.
         if popover.isShown {
+            guard popover.contentSize != size else { return }
+            popover.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
             popover.contentSize = size
         } else if let window = fallback {
+            guard window.frame.size != size else { return }
             var frame = window.frame
             frame.origin.y += frame.height - size.height
             frame.size = size
             window.setFrame(frame, display: true)
+        } else {
+            viewport.setFrameSize(size)
         }
     }
 
@@ -745,7 +782,6 @@ final class MenuPanel: NSObject, NSPopoverDelegate, NSWindowDelegate {
         fallback?.contentViewController = nil
         fallback = nil
         anchor?.highlight(false)
-        scroll.documentView = nil
         visibilityChanged(false)
     }
 }
@@ -755,28 +791,29 @@ private extension NSRect {
 }
 
 private struct PanelContent: View {
-    let route: PanelRoute
-    let lastPage: SettingsPage
-    let updateAvailable: Bool
+    @ObservedObject var navigation: PanelNavigation
+    @ObservedObject var update: UpdatePanel
+    @ObservedObject var access: AccessStatus
     let updatePreferenceChanged: (Bool) -> Void
     @AppStorage("showUpdateBadge") private var showUpdateBadge = false
     @ObservedObject var model: Preferences
-    let phase: AccessStatus.Phase
-    let requested: Bool
-    let paused: Bool
+    private var route: PanelRoute { navigation.route }
+    private var phase: AccessStatus.Phase { access.phase }
     let pause: () -> Void
     let checkUpdates: () -> Void
     let navigate: (PanelRoute) -> Void
     let request: () -> Void
     let close: () -> Void
-    let resize: () -> Void
+    let resize: (PanelMeasurement) -> Void
 
     var body: some View {
         VStack(spacing: 16) {
             switch route {
             case .home: home
             case .welcome:
-                WelcomeScreen(phase: phase, requested: requested, request: request, close: close)
+                WelcomeScreen(phase: phase, requested: navigation.requested, request: request, close: close)
+            case .update:
+                UpdateScreen(model: update, retry: checkUpdates, close: close)
             case .about:
                 VStack(spacing: 10) {
                     Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 88, height: 88)
@@ -784,23 +821,24 @@ private struct PanelContent: View {
                     let info = Bundle.main.infoDictionary
                     let version = info?["CFBundleShortVersionString"] as? String ?? "—"
                     Text("Версия \(version)").foregroundStyle(.secondary)
-                    Button(updateAvailable ? "Доступно обновление…" : "Проверить обновления…", action: checkUpdates).linotypeButton()
-                    Toggle("Показывать точку при наличии обновления", isOn: $showUpdateBadge)
-                        .toggleStyle(.switch).padding(.top, 8)
-                        .onChange(of: showUpdateBadge) { updatePreferenceChanged($0) }
-                    Text("Проверять GitHub раз в день без автоматической установки.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }.padding(.bottom, 28)
+                    Button(navigation.updateAvailable ? "Доступно обновление…" : "Проверить обновления…", action: checkUpdates).linotypeButton()
+                    Toggle("Показывать точку при наличии обновления", isOn: Binding(
+                        get: { showUpdateBadge },
+                        set: { showUpdateBadge = $0; updatePreferenceChanged($0) }
+                    ))
+                    .toggleStyle(.switch).padding(.top, 8)
+                }.padding(.horizontal, 20).padding(.bottom, 20)
             case .settings(let page):
                 SettingsContent(model: model, page: page)
             }
         }
-        .frame(width: 460)
+        .frame(width: PanelMetrics.width)
         .fixedSize(horizontal: false, vertical: true)
-        .background(GeometryReader { proxy in
-            Color.clear.preference(key: ContentHeight.self, value: proxy.size.height)
-        })
-        .onPreferenceChange(ContentHeight.self) { _ in resize() }
+        .onGeometryChange(for: PanelMeasurement.self) { [route] proxy in
+            PanelMeasurement(route: route, height: proxy.size.height)
+        } action: { measurement in
+            resize(measurement)
+        }
     }
 
     private var home: some View {
@@ -809,7 +847,7 @@ private struct PanelContent: View {
                 Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 48, height: 48)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Linotype").font(.title2.bold())
-                    Text(phase == .startFailed ? "Ввод недоступен" : phase != .ready ? "Нужен доступ" : paused ? "На паузе" :
+                    Text(phase == .startFailed ? "Ввод недоступен" : phase != .ready ? "Нужен доступ" : navigation.paused ? "На паузе" :
                             model.store.autoSwitchEnabled ? "Работает" : "Выключено").foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -824,9 +862,9 @@ private struct PanelContent: View {
                 }
                 Divider()
                 Button(action: pause) {
-                    Label(paused ? "Возобновить" : "Пауза на 15 минут", systemImage: paused ? "play.circle" : "pause.circle")
+                    Label(navigation.paused ? "Возобновить" : "Пауза на 15 минут", systemImage: navigation.paused ? "play.circle" : "pause.circle")
                         .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                }.buttonStyle(.plain).disabled(!model.store.autoSwitchEnabled && !paused)
+                }.buttonStyle(.plain).disabled(!model.store.autoSwitchEnabled && !navigation.paused)
             }.padding(14).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
             Button { navigate(.settings(.stats)) } label: {
                 HStack {
@@ -840,10 +878,14 @@ private struct PanelContent: View {
                 }.padding(14).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
             }.buttonStyle(.plain)
             VStack(spacing: 0) {
-                link("Настройки", "gearshape", .settings(lastPage))
+                link("Настройки", "gearshape", .settings(navigation.lastPage))
                 Divider()
                 link(phase == .ready ? "Добро пожаловать" : "Настроить доступ", "hand.wave", .welcome)
                 Divider()
+                if update.pending {
+                    link("Обновление Linotype", "arrow.down.circle", .update)
+                    Divider()
+                }
                 link("О Linotype", "info.circle", .about)
             }
             Divider()
@@ -860,7 +902,7 @@ private struct PanelContent: View {
             HStack(spacing: 10) {
                 Image(systemName: symbol).frame(width: 20).foregroundStyle(.secondary)
                 Text(title)
-                if destination == .about && updateAvailable {
+                if destination == .about && navigation.updateAvailable {
                     Circle().fill(Color.accentColor).frame(width: 7, height: 7)
                         .accessibilityLabel("Доступно обновление")
                 }

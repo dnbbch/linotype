@@ -9,6 +9,7 @@
 /* Begin PBXBuildFile section */
 		BB000001 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = BB000002 /* Sparkle */; };
 		A1000001 /* LinotypeApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000001 /* LinotypeApp.swift */; };
+		A10000F1 /* UpdatePanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000F1 /* UpdatePanel.swift */; };
 		A1000002 /* EventTap.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000002 /* EventTap.swift */; };
 		A1000003 /* TextBuffer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000003 /* TextBuffer.swift */; };
 		A1000004 /* Classifier.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000004 /* Classifier.swift */; };
@@ -35,6 +36,7 @@
 
 /* Begin PBXFileReference section */
 		A2000001 /* LinotypeApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LinotypeApp.swift; sourceTree = "<group>"; };
+		A20000F1 /* UpdatePanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdatePanel.swift; sourceTree = "<group>"; };
 		A2000002 /* EventTap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EventTap.swift; sourceTree = "<group>"; };
 		A2000003 /* TextBuffer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TextBuffer.swift; sourceTree = "<group>"; };
 		A2000004 /* Classifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Classifier.swift; sourceTree = "<group>"; };
@@ -89,6 +91,7 @@
 			isa = PBXGroup;
 			children = (
 				A2000001 /* LinotypeApp.swift */,
+				A20000F1 /* UpdatePanel.swift */,
 				A2000021 /* SettingsWindowController.swift */,
 				A2000031 /* OnboardingWindowController.swift */,
 				A2000022 /* SwitchHUD.swift */,
@@ -230,6 +233,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				A1000001 /* LinotypeApp.swift in Sources */,
+				A10000F1 /* UpdatePanel.swift in Sources */,
 				A1000002 /* EventTap.swift in Sources */,
 				A1000003 /* TextBuffer.swift in Sources */,
 				A1000004 /* Classifier.swift in Sources */,

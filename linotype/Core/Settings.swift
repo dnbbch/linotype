@@ -49,6 +49,11 @@ final class SettingsStore {
 
     var liveYo: Bool { typographyMode == .live && smartYo }
 
+    var showReviewHint: Bool {
+        get { d.object(forKey: "showReviewHint") as? Bool ?? true }
+        set { d.set(newValue, forKey: "showReviewHint") }
+    }
+
     var reviewSpacing: Bool {
         get { d.object(forKey: "reviewSpacing") as? Bool ?? true }
         set { d.set(newValue, forKey: "reviewSpacing") }

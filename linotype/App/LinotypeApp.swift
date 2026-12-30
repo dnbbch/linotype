@@ -18,7 +18,9 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
     #if !INPUT_TESTS
     private var updateTimer: Timer?
     private var badge: NSView?
-    private lazy var updates = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: self, userDriverDelegate: nil)
+    private lazy var updates = SPUUpdater(hostBundle: .main, applicationBundle: .main,
+                                          userDriver: panel.update, delegate: self)
+    private var updaterStarted = false
     #endif
     private lazy var panel = MenuPanel(access: access, retry: { [weak self] in self?.refreshAccess() },
                                       pause: { [weak self] in self?.togglePause() },
@@ -106,6 +108,7 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
         DiagnosticLog.log("START build=\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?")")
         setupMenuBar()
         #if !INPUT_TESTS
+        panel.update.focus = { [weak self] in self?.present(.update) }
         panel.updatePreferenceChanged = { [weak self] in self?.configureUpdateChecks($0) }
         configureUpdateChecks(UserDefaults.standard.bool(forKey: "showUpdateBadge"))
         #endif
@@ -124,9 +127,10 @@ final class LinotypeApp: NSObject, NSApplicationDelegate {
     }
 
     @objc private func checkForUpdates() {
-        panel.close()
         #if !INPUT_TESTS
-        updates.checkForUpdates(nil)
+        present(.update)
+        guard !panel.update.pending, startUpdater() else { return }
+        updates.checkForUpdates()
         #endif
     }
 
@@ -1414,6 +1418,18 @@ func hudSurface(_ content: NSView) -> NSView {
 
 #if !INPUT_TESTS
 extension LinotypeApp: SPUUpdaterDelegate {
+    private func startUpdater() -> Bool {
+        if updaterStarted { return true }
+        do {
+            try updates.start()
+            updaterStarted = true
+            return true
+        } catch {
+            panel.update.display(.failed(error.localizedDescription))
+            return false
+        }
+    }
+
     private func configureUpdateChecks(_ enabled: Bool) {
         updateTimer?.invalidate()
         updateTimer = nil
@@ -1422,9 +1438,9 @@ extension LinotypeApp: SPUUpdaterDelegate {
         let last = UserDefaults.standard.object(forKey: "lastLinotypeUpdateCheck") as? Date ?? .distantPast
         let timer = Timer(fire: min(last.addingTimeInterval(interval), Date().addingTimeInterval(interval)),
                           interval: interval, repeats: true) { [weak self] _ in
-            guard let self, self.updates.updater.canCheckForUpdates else { return }
+            guard let self, self.startUpdater(), self.updates.canCheckForUpdates else { return }
             UserDefaults.standard.set(Date(), forKey: "lastLinotypeUpdateCheck")
-            self.updates.updater.checkForUpdateInformation()
+            self.updates.checkForUpdateInformation()
         }
         timer.tolerance = 300
         RunLoop.main.add(timer, forMode: .default)
